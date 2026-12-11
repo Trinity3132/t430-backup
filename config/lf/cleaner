@@ -1,0 +1,4 @@
+#!/bin/sh
+if [ -n "${FIFI_UETZUGPP:-}" ]; then
+  printf '{"action":"remove","identifier":"PREVIEW"}\n' > "$FIFI_UETZUGPP"
+fi

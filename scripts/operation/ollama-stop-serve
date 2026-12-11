@@ -1,0 +1,44 @@
+#!/bin/bash
+
+# Ollama configuration
+STATE_DIR="$HOME/.local/state/ollama"
+PID_FILE="$STATE_DIR/ollama.pid"
+
+if [[ ! -f "$PID_FILE" ]]; then
+    notify-send "Ollama" "Server is not running."
+    exit 0
+fi
+
+PID=$(cat "$PID_FILE")
+
+# Verify process
+if ! kill -0 "$PID" 2>/dev/null; then
+    rm -f "$PID_FILE"
+    notify-send "Ollama" "Server is already stopped."
+    exit 0
+fi
+
+# Verify that this is actually Ollama serve
+CMD=$(ps -p "$PID" -o args=)
+
+if [[ "$CMD" != *"ollama serve"* ]]; then
+    rm -f "$PID_FILE"
+    notify-send -u critical "Ollama" "PID does not belong to Ollama serve."
+    exit 1
+fi
+
+# Stop server
+kill "$PID"
+
+# Wait for termination
+for i in {1..5}; do
+    if ! kill -0 "$PID" 2>/dev/null; then
+        rm -f "$PID_FILE"
+        notify-send "Ollama" "Server stopped."
+        exit 0
+    fi
+    sleep 1
+done
+
+notify-send -u critical "Ollama" "Server did not stop within 5 seconds."
+exit 1

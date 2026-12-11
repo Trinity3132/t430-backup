@@ -1,0 +1,38 @@
+#!/bin/bash
+
+# Ollama configuration
+OLLAMA_BIN="/usr/local/bin/ollama"
+STATE_DIR="$HOME/.local/state/ollama"
+PID_FILE="$STATE_DIR/ollama.pid"
+LOG_FILE="$STATE_DIR/ollama.log"
+
+mkdir -p "$STATE_DIR"
+
+# Check if already running
+if [[ -f "$PID_FILE" ]]; then
+    PID=$(cat "$PID_FILE")
+
+    if kill -0 "$PID" 2>/dev/null; then
+        echo "Ollama is already running."
+        exit 0
+    else
+        rm -f "$PID_FILE"
+    fi
+fi
+
+# Start Ollama in background
+nohup "$OLLAMA_BIN" serve >> "$LOG_FILE" 2>&1 < /dev/null &
+
+PID=$!
+echo "$PID" > "$PID_FILE"
+
+# Verify startup
+sleep 1
+
+if kill -0 "$PID" 2>/dev/null; then
+    notify-send "Ollama" "Server started in background."
+else
+    rm -f "$PID_FILE"
+    notify-send -u critical "Ollama" "Failed to start server."
+    exit 1
+fi

@@ -1,0 +1,27 @@
+#!/bin/zsh
+# ~/.zprofile (login shell config)
+
+# PATH
+export PATH="$HOME/.local/bin:$PATH"
+for dir in "$HOME/.local/bin/scripts/"*; do
+  [ -d "$dir" ] && PATH="$dir:$PATH"
+done
+export PATH
+
+export LANG=en_US.UTF-8
+export LC_ALL=en_US.UTF-8
+
+# Editors
+export TERM="xterm-256color"
+export EDITOR=nvim
+export VISUAL=nvim
+export BROWSER=firefox
+
+# VA-API (Intel Ivy Bridge fix)
+export LIBVA_DRIVER_NAME=i965
+export LIBVA_DRIVERS_PATH=/usr/lib64/dri
+
+# Autostart X on tty1
+if [[ -z "$DISPLAY" && "$XDG_VTNR" == 1 ]]; then
+  exec startx
+fi

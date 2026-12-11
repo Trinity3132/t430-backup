@@ -1,0 +1,45 @@
+#!/bin/bash
+# lf wrapper with ueberzugpp support + proper cleanup
+
+set -e
+
+cleanup() {
+    # Remove all previews before exit
+    [ -n "$FIFI_UETZUGPP" ] && printf '{"action":"remove_all"}\n' > "$FIFI_UETZUGPP" 2>/dev/null
+    # Close FIFO
+    [ -n "$FIFI_UETZUGPP" ] && exec 3>&- 2>/dev/null
+    [ -f "$FIFI_UETZUGPP" ] && rm -f "$FIFI_UETZUGPP"
+    # Kill ueberzug process
+    [ -n "$UEBERZUG_PID" ] && kill "$UEBERZUG_PID" 2>/dev/null || true
+    cd "$HOME" || true
+}
+
+# Skip ueberzug for SSH sessions
+if [ -n "$SSH_CLIENT" ] || [ -n "$SSH_TTY" ]; then
+    lf "$@"
+    exit
+fi
+
+# Prepare cache & FIFO
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/lf"
+mkdir -p "$CACHE_DIR"
+export FIFI_UETZUGPP="$CACHE_DIR/ueberzugpp$$"
+mkfifo "$FIFI_UETZUGPP"
+
+# Start ueberzug layer
+ueberzug layer -s <"$FIFI_UETZUGPP" -p json &
+UEBERZUG_PID=$!
+exec 3>"$FIFI_UETZUGPP"
+
+# Trap for cleanup on exit or interruption
+trap cleanup HUP INT QUIT TERM EXIT
+
+# Export helper to remove previous preview
+remove_preview() {
+    [ -n "$FIFI_UETZUGPP" ] && printf '{"action":"remove","identifier":"PREVIEW"}\n' > "$FIFI_UETZUGPP"
+}
+export -f remove_preview
+
+# Run lf normally
+lf -single "$@" 3>&-
+

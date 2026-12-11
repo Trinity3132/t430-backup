@@ -1,0 +1,10 @@
+checking file config.def.h
+Hunk #1 succeeded at 16 with fuzz 3 (offset 3 lines).
+checking file dmenu.1
+Hunk #1 succeeded at 4 with fuzz 1.
+Hunk #2 succeeded at 58 with fuzz 2 (offset 9 lines).
+checking file dmenu.c
+Hunk #1 succeeded at 84 (offset 7 lines).
+Hunk #2 succeeded at 178 (offset 26 lines).
+Hunk #3 FAILED at 714.
+1 out of 3 hunks FAILED

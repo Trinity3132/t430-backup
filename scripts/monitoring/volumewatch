@@ -1,0 +1,11 @@
+#!/bin/sh
+
+pid=$(pidof dwmblocks)
+
+## Listen for volume events
+pactl subscribe | while read -r line; do
+ if echo "$line" | grep -q "sink"; then
+    kill -44 "$pid"   # Update volume block instantly
+ fi
+done
+

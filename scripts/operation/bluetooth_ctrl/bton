@@ -1,0 +1,17 @@
+#!/bin/bash
+
+SERVICE="/var/service/bluetoothd"
+
+if [ ! -L "$SERVICE" ]; then
+    notify-send "Bluetooth" "Service is not enabled."
+    exit 1
+fi
+
+sudo rm -f "$SERVICE/down" || exit 1
+
+if sudo sv up "$SERVICE"; then
+    notify-send "Bluetooth" "Enabled and started."
+else
+    notify-send "Bluetooth" "Failed to start."
+    exit 1
+fi

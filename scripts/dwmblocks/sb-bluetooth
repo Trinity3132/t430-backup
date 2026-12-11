@@ -1,0 +1,21 @@
+#!/usr/bin/env zsh
+
+# Hide when bluetoothd is not running
+if ! pgrep -x bluetoothd >/dev/null 2>&1; then
+    exit 0
+fi
+
+# Scanning takes priority
+if bluetoothctl show 2>/dev/null | grep -q 'Discovering: yes'; then
+    echo "| 󰂴 "
+    exit 0
+fi
+
+# Check whether any device is connected
+if bluetoothctl devices Connected 2>/dev/null | grep -q '^Device '; then
+    echo "| 󰂱 "
+    exit 0
+fi
+
+# Bluetooth is active and idle
+echo "| 󰂯 "

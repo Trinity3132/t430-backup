@@ -1,0 +1,93 @@
+#![enable(implicit_some)]
+#![enable(unwrap_newtypes)]
+#![enable(unwrap_variant_newtypes)]
+
+(
+    // TokyoNight base palette
+    background_color: "rgb(26, 27, 38)",
+    text_color: "rgb(192, 202, 245)",
+    header_background_color: "rgb(36, 40, 59)",
+    modal_background_color: "rgb(36, 40, 59)",
+    modal_backdrop: true,
+
+    // Metadata
+    preview_label_style: (
+        fg: "rgb(122, 162, 247)",
+    ),
+    preview_metadata_group_style: (
+        fg: "rgb(187, 154, 247)",
+        modifiers: "Bold",
+    ),
+
+    // Selection
+    highlighted_item_style: (
+        fg: "rgb(125, 207, 255)",
+        modifiers: "Bold",
+    ),
+    current_item_style: (
+        fg: "rgb(26, 27, 38)",
+        bg: "rgb(122, 162, 247)",
+        modifiers: "Bold",
+    ),
+
+    // Borders
+    borders_style: (
+        fg: "rgb(65, 72, 104)",
+    ),
+    highlight_border_style: (
+        fg: "rgb(122, 162, 247)",
+    ),
+
+    // Browser icons
+    symbols: (
+        song: " ",
+        dir: " ",
+        playlist: "󰲸 ",
+        marker: "󰄾",
+        ellipsis: "…",
+        song_style: (fg: "rgb(125, 207, 255)"),
+        dir_style: (fg: "rgb(122, 162, 247)"),
+        playlist_style: (fg: "rgb(187, 154, 247)"),
+    ),
+
+    // Notifications
+    level_styles: (
+        info: (fg: "rgb(125, 207, 255)"),
+        warn: (fg: "rgb(224, 175, 104)"),
+        error: (fg: "rgb(247, 118, 142)"),
+        debug: (fg: "rgb(158, 206, 106)"),
+        trace: (fg: "rgb(187, 154, 247)"),
+    ),
+
+    // Playback progress
+    progress_bar: (
+        symbols: ["=", "=", "=", "-", ">"],
+        track_style: (fg: "rgb(65, 72, 104)"),
+        elapsed_style: (fg: "rgb(122, 162, 247)"),
+        thumb_style: (
+            fg: "rgb(125, 207, 255)",
+            modifiers: "Bold",
+        ),
+        use_track_when_empty: true,
+    ),
+
+    // Scrollbar
+    scrollbar: (
+        symbols: ["=", "=", "=", "-", ">"],
+        track_style: (fg: "rgb(65, 72, 104)"),
+        ends_style: (fg: "rgb(86, 95, 137)"),
+        thumb_style: (fg: "rgb(122, 162, 247)"),
+    ),
+
+    // Tabs
+    tab_bar: (
+        active_style: (
+            fg: "rgb(26, 27, 38)",
+            bg: "rgb(122, 162, 247)",
+            modifiers: "Bold",
+        ),
+        inactive_style: (
+            fg: "rgb(169, 177, 214)",
+        ),
+    ),
+)

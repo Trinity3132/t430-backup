@@ -1,0 +1,78 @@
+# ==========================================
+# ZATHURA CONFIGURATION
+# TokyoNight-inspired
+# ==========================================
+
+# General
+set selection-clipboard clipboard
+set adjust-open "best-fit"
+set pages-per-row 1
+set scroll-step 50
+set zoom-step 10
+set zoom-min 10
+set zoom-max 1000
+set statusbar-basename true
+set window-title-basename true
+
+# Interface
+set statusbar-home-tilde true
+set smooth-scroll true
+set scroll-full-overlap 0.05
+
+# Colors - TokyoNight
+set default-bg "#1a1b26"
+set default-fg "#c0caf5"
+
+set statusbar-bg "#16161e"
+set statusbar-fg "#c0caf5"
+
+set inputbar-bg "#16161e"
+set inputbar-fg "#7aa2f7"
+
+set notification-bg "#16161e"
+set notification-fg "#c0caf5"
+
+set notification-error-bg "#f7768e"
+set notification-error-fg "#1a1b26"
+
+set notification-warning-bg "#e0af68"
+set notification-warning-fg "#1a1b26"
+
+# Document colors
+set render-loading-bg "#1a1b26"
+set render-loading-fg "#7aa2f7"
+
+# Highlight
+set highlight-color "#e0af68"
+set highlight-active-color "#7aa2f7"
+
+# Recolor
+set recolor false
+set recolor-darkcolor "#c0caf5"
+set recolor-lightcolor "#1a1b26"
+
+# Window title
+set window-title-page true
+
+
+# Navigation
+map J scroll down
+map K scroll up
+
+# Zoom
+map + zoom in
+map - zoom out
+map = zoom best-fit
+
+# Page navigation
+map gg goto top
+map G goto bottom
+
+# Fullscreen
+map f toggle_fullscreen
+
+# Recolor
+map r recolor
+
+# Quit
+map q quit

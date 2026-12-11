@@ -1,0 +1,606 @@
+#!/usr/bin/env bash
+
+# ============================================================
+# Bluetooth Control Script
+# Void Linux / runit / BlueZ / fzf / Dunst
+#
+# Features:
+#   - Bluetooth service management
+#   - Manual-only Bluetooth startup
+#   - Device scanning
+#   - Device pairing and trust management
+#   - Connect paired devices
+#   - Disconnect connected devices
+#   - Notifications with status indicators
+#
+# Dependencies:
+#   bluetoothctl, fzf, notify-send, sudo, sv
+# ============================================================
+
+set -u
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+SCAN_TIME=10
+
+SERVICE="/var/service/bluetoothd"
+DOWN_FILE="$SERVICE/down"
+
+APP_NAME="btctl"
+
+export FZF_DEFAULT_OPTS="
+    --layout=reverse
+    --height=60%
+    --margin=10%,20%
+    --border=rounded
+    --info=inline-right
+    --cycle
+"
+
+# ============================================================
+# NOTIFICATIONS
+# ============================================================
+
+notify() {
+    local urgency="$1"
+    local message="$2"
+    local icon="$3"
+
+    notify-send \
+        -a "$APP_NAME" \
+        -u "$urgency" \
+        "󰂯 Bluetooth" \
+        "$icon $message" 2>/dev/null || true
+}
+
+success() {
+    notify normal "$1" "󰄬"
+}
+
+warning() {
+    notify normal "$1" "󰀦"
+}
+
+error() {
+    notify critical "$1" "󰅚"
+}
+
+info() {
+    notify low "$1" "󰋼"
+}
+
+# ============================================================
+# DEPENDENCY CHECK
+# ============================================================
+
+for cmd in bluetoothctl fzf notify-send sudo sv; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "Missing dependency: $cmd"
+        exit 1
+    fi
+done
+
+# ============================================================
+# TEMPORARY DEVICE LIST
+# ============================================================
+
+DEVICES=$(mktemp) || exit 1
+
+trap 'rm -f "$DEVICES"' EXIT HUP INT TERM
+
+# ============================================================
+# SERVICE MANAGEMENT
+# ============================================================
+
+# Check if bluetoothd is enabled under runit.
+
+service_enabled() {
+    [ -L "$SERVICE" ] && [ -d "$SERVICE" ]
+}
+
+# Get service status.
+
+service_status() {
+    sudo sv status "$SERVICE" 2>&1
+}
+
+# Start Bluetooth service.
+# Remove the down file to allow manual startup.
+
+start_service() {
+
+    if ! service_enabled; then
+        error "Bluetooth service is not enabled."
+        return 1
+    fi
+
+    info "Starting Bluetooth service..."
+
+    if ! sudo rm -f "$DOWN_FILE"; then
+        error "Unable to remove Bluetooth down file."
+        return 1
+    fi
+
+    if sudo sv -w 10 up "$SERVICE" >/dev/null 2>&1; then
+
+        if service_status | grep -q "^run:"; then
+            success "Bluetooth service started."
+            return 0
+        fi
+
+    fi
+
+    # Restore manual-only startup if starting fails.
+
+    sudo sv down "$SERVICE" >/dev/null 2>&1 || true
+    sudo touch "$DOWN_FILE" 2>/dev/null || true
+
+    error "Failed to start Bluetooth service."
+    return 1
+}
+
+# Stop Bluetooth service.
+# Restore the down file to prevent automatic startup.
+
+stop_service() {
+
+    if ! service_enabled; then
+        error "Bluetooth service is not enabled."
+        return 1
+    fi
+
+    info "Stopping Bluetooth service..."
+
+    if sudo sv -w 10 down "$SERVICE" >/dev/null 2>&1; then
+
+        if ! sudo touch "$DOWN_FILE"; then
+            error "Service stopped, but failed to restore down file."
+            return 1
+        fi
+
+        if service_status | grep -q "^down:"; then
+            success "Bluetooth service stopped."
+            return 0
+        fi
+
+    fi
+
+    error "Failed to stop Bluetooth service."
+    return 1
+}
+
+# Bluetooth service menu.
+
+service_menu() {
+
+    while :; do
+
+        local OPTION
+
+        OPTION=$(printf '%s\n' \
+            "󰐊  Start bluetoothd" \
+            "󰓛  Stop bluetoothd" \
+            "󰌍  Back" |
+            fzf --prompt="Bluetooth Service > ")
+
+        case "$OPTION" in
+
+            "󰐊  Start bluetoothd")
+                start_service
+                ;;
+
+            "󰓛  Stop bluetoothd")
+                stop_service
+                ;;
+
+            "󰌍  Back"|"")
+                return
+                ;;
+
+        esac
+
+    done
+}
+
+# ============================================================
+# BLUETOOTH READINESS CHECK
+# ============================================================
+
+bluetooth_ready() {
+
+    if ! service_enabled; then
+        error "Bluetooth service is not enabled."
+        return 1
+    fi
+
+    local STATUS
+
+    STATUS=$(service_status)
+
+    if [[ "$STATUS" != run:* ]]; then
+        warning "Bluetooth service is not running."
+        return 1
+    fi
+
+    local ADAPTER
+
+    ADAPTER=$(bluetoothctl show 2>/dev/null)
+
+    if ! grep -q "^Controller " <<< "$ADAPTER"; then
+        error "No Bluetooth adapter detected."
+        return 1
+    fi
+
+    if ! grep -q "Powered: yes" <<< "$ADAPTER"; then
+        warning "Bluetooth adapter is powered off."
+        return 1
+    fi
+
+    return 0
+}
+
+# ============================================================
+# DEVICE DISCOVERY
+# ============================================================
+
+# Retrieve Bluetooth devices.
+#
+# Usage:
+#   get_devices devices
+#   get_devices devices Paired
+#   get_devices devices Connected
+
+get_devices() {
+
+    bluetoothctl "$@" 2>/dev/null |
+        awk '
+            /^Device / {
+
+                mac = $2
+                name = ""
+
+                if (NF >= 3) {
+                    name = substr($0, index($0, $3))
+                }
+
+                if (name == "") {
+                    name = mac
+                }
+
+                if (mac != "") {
+                    print mac "|" name
+                }
+            }
+        ' |
+        awk -F'|' '!seen[$1]++'
+}
+
+# Get device name using MAC address.
+
+device_name() {
+
+    local MAC="$1"
+
+    awk -F'|' -v mac="$MAC" '
+        $1 == mac {
+            print $2
+            exit
+        }
+    ' "$DEVICES"
+}
+
+# Select Bluetooth device.
+
+select_device() {
+
+    [ -s "$DEVICES" ] || return 1
+
+    awk -F'|' '{print $1 "|" $2}' "$DEVICES" |
+        fzf \
+            --delimiter='|' \
+            --with-nth=2.. \
+            --accept-nth=1 \
+            --prompt="Select device > "
+}
+
+# ============================================================
+# CONNECT DEVICE
+# ============================================================
+
+connect_device() {
+
+    local MAC="$1"
+    local NAME
+
+    NAME=$(device_name "$MAC")
+
+    [ -n "$MAC" ] || return 1
+
+    [ -n "$NAME" ] || NAME="$MAC"
+
+    info "Connecting to $NAME..."
+
+    bluetoothctl connect "$MAC" >/dev/null 2>&1 || true
+
+    local i=0
+
+    while [ "$i" -lt 8 ]; do
+
+        if bluetoothctl info "$MAC" 2>/dev/null |
+            grep -q "Connected: yes"; then
+
+            success "$NAME connected successfully."
+            return 0
+        fi
+
+        sleep 1
+        i=$((i + 1))
+
+    done
+
+    error "Failed to connect to $NAME."
+    return 1
+}
+
+# ============================================================
+# DISCONNECT DEVICE
+# ============================================================
+
+disconnect_device() {
+
+    local MAC="$1"
+    local NAME
+
+    NAME=$(device_name "$MAC")
+
+    [ -n "$MAC" ] || return 1
+
+    [ -n "$NAME" ] || NAME="$MAC"
+
+    info "Disconnecting $NAME..."
+
+    bluetoothctl disconnect "$MAC" >/dev/null 2>&1 || true
+
+    local i=0
+
+    while [ "$i" -lt 8 ]; do
+
+        if ! bluetoothctl info "$MAC" 2>/dev/null |
+            grep -q "Connected: yes"; then
+
+            success "$NAME disconnected."
+            return 0
+        fi
+
+        sleep 1
+        i=$((i + 1))
+
+    done
+
+    error "Failed to disconnect $NAME."
+    return 1
+}
+
+# ============================================================
+# PAIR DEVICE
+# ============================================================
+
+pair_device() {
+
+    local MAC="$1"
+    local NAME
+
+    NAME=$(device_name "$MAC")
+
+    [ -n "$MAC" ] || return 1
+
+    [ -n "$NAME" ] || NAME="$MAC"
+
+    # Check if already paired.
+
+    if bluetoothctl info "$MAC" 2>/dev/null |
+        grep -q "Paired: yes"; then
+
+        warning "$NAME is already paired."
+
+        bluetoothctl trust "$MAC" >/dev/null 2>&1
+
+        connect_device "$MAC"
+        return
+    fi
+
+    info "Pairing with $NAME..."
+
+    bluetoothctl agent on >/dev/null 2>&1
+    bluetoothctl default-agent >/dev/null 2>&1
+
+    if bluetoothctl pair "$MAC" >/dev/null 2>&1; then
+
+        bluetoothctl trust "$MAC" >/dev/null 2>&1
+
+        success "$NAME paired successfully."
+
+        connect_device "$MAC"
+
+    else
+
+        error "Pairing with $NAME failed."
+
+        return 1
+
+    fi
+}
+
+# ============================================================
+# DEVICE ACTION MENU
+# ============================================================
+
+device_action_menu() {
+
+    local MAC="$1"
+    local ACTION
+
+    ACTION=$(printf '%s\n' \
+        "󰂱  Connect" \
+        "󰌾  Pair" \
+        "󰌍  Back" |
+        fzf --prompt="Device Action > ")
+
+    case "$ACTION" in
+
+        "󰂱  Connect")
+            connect_device "$MAC"
+            ;;
+
+        "󰌾  Pair")
+            pair_device "$MAC"
+            ;;
+
+        *)
+            return
+            ;;
+
+    esac
+}
+
+# ============================================================
+# SCAN NEARBY DEVICES
+# ============================================================
+
+scan_devices() {
+
+    bluetooth_ready || return
+
+    info "Scanning for Bluetooth devices..."
+
+    bluetoothctl --timeout "$SCAN_TIME" scan on \
+        >/dev/null 2>&1
+
+    get_devices devices > "$DEVICES"
+
+    if [ ! -s "$DEVICES" ]; then
+        warning "No Bluetooth devices found."
+        return
+    fi
+
+    local COUNT
+
+    COUNT=$(wc -l < "$DEVICES")
+
+    success "Scan complete. Found $COUNT device(s)."
+
+    local MAC
+
+    MAC=$(select_device) || return
+
+    [ -n "$MAC" ] || return
+
+    device_action_menu "$MAC"
+}
+
+# ============================================================
+# PAIRED DEVICES
+# ============================================================
+
+paired_devices() {
+
+    bluetooth_ready || return
+
+    get_devices devices Paired > "$DEVICES"
+
+    if [ ! -s "$DEVICES" ]; then
+        warning "No paired devices found."
+        return
+    fi
+
+    local MAC
+
+    MAC=$(select_device) || return
+
+    [ -n "$MAC" ] || return
+
+    connect_device "$MAC"
+}
+
+# ============================================================
+# CONNECTED DEVICES
+# ============================================================
+
+connected_devices() {
+
+    bluetooth_ready || return
+
+    get_devices devices Connected > "$DEVICES"
+
+    if [ ! -s "$DEVICES" ]; then
+        warning "No connected Bluetooth devices found."
+        return
+    fi
+
+    local MAC
+
+    MAC=$(select_device) || return
+
+    [ -n "$MAC" ] || return
+
+    local ACTION
+
+    ACTION=$(printf '%s\n' \
+        "󰂲  Disconnect" \
+        "󰌍  Back" |
+        fzf --prompt="Device Action > ")
+
+    case "$ACTION" in
+
+        "󰂲  Disconnect")
+            disconnect_device "$MAC"
+            ;;
+
+        *)
+            return
+            ;;
+
+    esac
+}
+
+# ============================================================
+# MAIN MENU
+# ============================================================
+
+while :; do
+
+    OPTION=$(printf '%s\n' \
+        "󰐊  1. Bluetooth Service" \
+        "󰂯  2. Scan for Bluetooth devices" \
+        "󰂱  3. Connect to paired device" \
+        "󰂲  4. Scan connected devices" \
+        "󰗼  5. Exit" |
+        fzf --prompt="Bluetooth Control > ")
+
+    case "$OPTION" in
+
+        "󰐊  1. Bluetooth Service")
+            service_menu
+            ;;
+
+        "󰂯  2. Scan for Bluetooth devices")
+            scan_devices
+            ;;
+
+        "󰂱  3. Connect to paired device")
+            paired_devices
+            ;;
+
+        "󰂲  4. Scan connected devices")
+            connected_devices
+            ;;
+
+        "󰗼  5. Exit"|"")
+            exit 0
+            ;;
+
+    esac
+
+done

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+
+PREV_FILE="/tmp/dwmblocks_cpu"
+
+read cpu user nice system idle iowait irq softirq steal rest < /proc/stat
+
+IDLE=$((idle + iowait))
+TOTAL=$((user + nice + system + idle + iowait + irq + softirq + steal))
+
+if [ -f "$PREV_FILE" ]; then
+    read PREV_TOTAL PREV_IDLE < "$PREV_FILE"
+
+    DIFF_TOTAL=$((TOTAL - PREV_TOTAL))
+    DIFF_IDLE=$((IDLE - PREV_IDLE))
+
+    if [ "$DIFF_TOTAL" -gt 0 ]; then
+        USAGE=$((100 * (DIFF_TOTAL - DIFF_IDLE) / DIFF_TOTAL))
+    else
+        USAGE=0
+    fi
+else
+    USAGE=0
+fi
+
+printf '%s %s\n' "$TOTAL" "$IDLE" > "$PREV_FILE"
+
+printf '|  : %s%%\n' "$USAGE"

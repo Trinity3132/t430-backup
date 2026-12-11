@@ -1,0 +1,111 @@
+#!/bin/bash
+
+# ==========================================================
+# Fuzzy finder with preview
+# Then open selection inside tmux + Neovim
+# ==========================================================
+
+# Use fd if available, otherwise fallback to find
+if command -v fd &>/dev/null; then
+    picker="fd --type f --type d --hidden --exclude .git"
+else
+    picker="find . -mindepth 1"
+fi
+
+
+# ==========================================================
+# FZF FILE PICKER
+# ==========================================================
+
+file="$($picker | fzf \
+    --prompt="🔍 Select a file or directory: " \
+    --preview '([[ -f {} ]] && bat --style=numbers --color=always --line-range :500 {} \
+    || ([[ -d {} ]] && ls -la --color=always {} ) \
+    || ([[ {} =~ \.(zip|tar|gz|bz2|xz|7z)$ ]] && bsdtar -tf {} | head -100)) 2>/dev/null' \
+    --height=100% \
+    --layout=default \
+    --border \
+    --preview-window="right:60%:border-left"
+)"
+
+
+# ==========================================================
+# NOTHING SELECTED
+# ==========================================================
+
+[ -z "$file" ] && exit 0
+
+
+# ==========================================================
+# ABSOLUTE PATH
+# ==========================================================
+
+file="$(realpath "$file")"
+
+
+# ==========================================================
+# DIRECTORY / FILE
+# ==========================================================
+
+if [[ -d "$file" ]]; then
+
+    dir="$file"
+    target="."
+
+else
+
+    dir="$(dirname "$file")"
+    target="$(basename "$file")"
+
+fi
+
+
+# ==========================================================
+# TMUX SESSION NAME
+# ==========================================================
+
+session="$(basename "$dir")"
+
+# Make the session name safe
+session="$(echo "$session" | tr '.:' '__')"
+
+# Add prefix
+session="code-$session"
+
+
+# ==========================================================
+# OPEN IN TMUX + NEOVIM
+# ==========================================================
+
+if tmux has-session -t "$session" 2>/dev/null; then
+
+    # ------------------------------------------
+    # Session already exists
+    # ------------------------------------------
+
+    if [[ "$target" != "." ]]; then
+
+        # Open selected file in a new window
+        tmux new-window \
+            -t "$session" \
+            -c "$dir" \
+            "nvim -- '$target'"
+
+    fi
+
+    # Attach
+    exec tmux attach-session -t "$session"
+
+
+else
+
+    # ------------------------------------------
+    # Create new session
+    # ------------------------------------------
+
+    exec tmux new-session \
+        -s "$session" \
+        -c "$dir" \
+        "nvim $target"
+
+fi

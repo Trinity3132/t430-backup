@@ -1,0 +1,102 @@
+#!/bin/bash
+
+# Cache sudo credentials
+sudo -v
+
+# Keep sudo alive while script runs
+while true; do sudo -n true; sleep 60; done 2>/dev/null &
+
+IFACE="wlp3s0"
+
+while true; do
+    CHOICE0=$(printf "Connection Control\nIwd Software Control\nWiFi Device Control\nQuit" | fzf --prompt="WiFi_Manager > ")
+
+    case "$CHOICE0" in
+
+        "Connection Control")
+            CHOICE01=$(printf "Check Connection Status\nCheck WiFi Signals\nConnect to WiFi\nDisconnect WiFi\nBack" | fzf --prompt="Connection_Control > ")
+
+            case "$CHOICE01" in
+                "Check Connection Status")
+                   iwctl station "$IFACE" show | bat --paging=always
+                    ;;
+
+                "Check WiFi Signals")
+                    iwctl station "$IFACE" get-networks | bat --paging=always
+                    ;;
+
+                "Connect to WiFi")
+                    NET=$(iwctl station "$IFACE" get-networks \
+                    | sed '1,4d' \
+                    | sed '/^$/d' \
+                    | fzf --prompt="Select Network > " --ansi \
+                    | awk '{print $1}')
+                    [ -n "$NET" ] && iwctl station "$IFACE" connect "$NET"
+                    ;;
+
+                "Disconnect WiFi")
+                    iwctl station "$IFACE" disconnect
+                    ;;
+
+                "Back")
+                    continue
+                    ;;
+            esac
+            ;;
+
+        "Iwd Software Control")
+            CHOICE02=$(printf "Check iwd Status\nEnable iwd\nDisable iwd\nBack" | fzf --prompt="Iwd_Control > ")
+
+            case "$CHOICE02" in
+                "Check iwd Status")
+                    sudo sv status iwd | bat --paging=always
+                    ;;
+               "Enable iwd")
+                    sudo sv up iwd
+                    if [ $? -eq 0 ]; then
+                    echo "iwd enabled" | bat --paging=always
+                    fi
+                    ;;
+                "Disable iwd")
+                    sudo sv down iwd
+                    if [ $? -eq 0 ]; then
+                        echo "iwd disabled" | bat --paging=always
+                    fi
+                    ;;
+
+                "Back")
+                    continue
+                    ;;
+            esac
+            ;;
+
+        "WiFi Device Control")
+            CHOICE03=$(printf "Check Device Status\nEnable Device\nDisable Device\nBack" | fzf --prompt="Device_Control > ")
+
+            case "$CHOICE03" in
+                "Check Device Status")
+                    ip -brief link show "$IFACE"
+                    rfkill list | bat --paging=always
+                    ;;
+
+                "Enable Device")
+                    sudo rfkill unblock wifi
+                    sudo ip link set "$IFACE" up
+                    ;;
+
+                "Disable Device")
+                    sudo rfkill block wifi
+                    sudo ip link set "$IFACE" down
+                    ;;
+
+                "Back")
+                    continue
+                    ;;
+            esac
+            ;;
+
+        "Quit")
+            exit 0
+            ;;
+    esac
+done

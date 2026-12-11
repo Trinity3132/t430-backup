@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+
+if pgrep -x ollama >/dev/null 2>&1; then
+    printf '|   \n'
+else
+    printf ''
+fi

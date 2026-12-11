@@ -1,0 +1,45 @@
+#!/bin/bash
+
+BAT="/sys/class/power_supply/BAT0"
+
+# Detect AC adapter (ThinkPad may use AC / ADP1 / ACAD)
+ac_online=0
+for ac in /sys/class/power_supply/*AC* /sys/class/power_supply/*ADP*; do
+    if [ -e "$ac/online" ]; then
+        ac_online=$(cat "$ac/online")
+        break
+    fi
+done
+
+# Plug status (based ONLY on AC)
+if [ "$ac_online" -eq 1 ]; then
+    plug_status="|  -AC Connected "
+else
+    plug_status="| 󱐤 -AC Not Detected "
+fi
+
+# Battery status
+if [ ! -d "$BAT" ]; then
+    bat_status=" 󱟩 -Not Detected "
+    echo "$plug_status|$bat_status"
+    exit 0
+fi
+
+status=$(cat "$BAT/status" 2>/dev/null)
+
+case "$status" in
+    Charging)
+        bat_status="󱟧 - Charging"
+        ;;
+    Discharging)
+        bat_status="󱟥 - Discharging"
+        ;;
+    Full)
+        bat_status="󱟣 - Battery Full"
+        ;;
+    *)
+        bat_status="󰂑 - Unknown"
+        ;;
+esac
+
+echo "|$plug_status|$bat_status"

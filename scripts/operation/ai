@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+
+MODEL="mimo-v2.6:9b"
+
+# Terminal session
+if [[ "$1" == "--terminal" ]]; then
+
+    MONITOR_PID=""
+
+    cleanup() {
+        trap - EXIT HUP INT TERM
+
+        # Stop the model-loading monitor
+        if [[ -n "$MONITOR_PID" ]]; then
+            kill "$MONITOR_PID" 2>/dev/null
+        fi
+
+        # Offload the model
+        ollama stop "$MODEL" >/dev/null 2>&1
+    }
+
+    # Cleanup when terminal exits
+    trap cleanup EXIT
+
+    # Handle terminal closure and termination
+    trap 'exit 0' HUP INT TERM
+
+    # Wait until the model is loaded
+    (
+        while true; do
+            if ollama ps 2>/dev/null | grep -Fq "$MODEL"; then
+                notify-send "AI" "LLM model is loaded"
+                exit 0
+            fi
+
+            sleep 1
+        done
+    ) &
+
+    MONITOR_PID=$!
+
+    # Launch interactive model
+    ollama run "$MODEL"
+
+    exit 0
+fi
+
+# Check Ollama server
+if ! ollama list >/dev/null 2>&1; then
+    notify-send "AI" "Ollama Server is down turn up the service first."
+    exit 1
+fi
+
+# Open terminal
+st -e "$0" --terminal

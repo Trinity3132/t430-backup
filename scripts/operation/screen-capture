@@ -1,0 +1,626 @@
+#!/usr/bin/env bash
+
+# ==================================================
+# Screenshot & Screen Recording Control
+# Void Linux | DWM | X11
+# ImageMagick + FFmpeg + FZF + Dunst
+# ==================================================
+
+SCREENSHOT_DIR="$HOME/personal_space/images/sreenshots"
+RECORDING_DIR="$HOME/personal_space/videos/screenrecords"
+
+STATE_DIR="$HOME/.local/state/screen-capture"
+PID_FILE="$STATE_DIR/recording.pid"
+TEMP_FILE="$STATE_DIR/recording.path"
+LOG_FILE="$STATE_DIR/ffmpeg.log"
+
+RECORDING_NOTIFICATION_ID=9991
+FPS=30
+
+mkdir -p "$SCREENSHOT_DIR" "$RECORDING_DIR" "$STATE_DIR"
+
+# ==================================================
+# Notifications
+# ==================================================
+
+notify() {
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send "Screen Capture" "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+recording_indicator_start() {
+    if command -v dunstify >/dev/null 2>&1; then
+        dunstify \
+            -u low \
+            -t 0 \
+            -r "$RECORDING_NOTIFICATION_ID" \
+            "● Recording in progress" \
+            "Screen capture is active."
+    fi
+}
+
+recording_indicator_stop() {
+    if command -v dunstify >/dev/null 2>&1; then
+        dunstify -C "$RECORDING_NOTIFICATION_ID" >/dev/null 2>&1
+    fi
+}
+
+# ==================================================
+# Dependencies
+# ==================================================
+
+check_dependencies() {
+    local missing=()
+
+    for cmd in import identify ffmpeg fzf slop xdotool; do
+        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+    done
+
+    if ((${#missing[@]})); then
+        printf 'Missing dependencies: %s\n' "${missing[*]}"
+        exit 1
+    fi
+
+    if [[ -z "$DISPLAY" ]]; then
+        notify "No X11 display detected."
+        exit 1
+    fi
+}
+
+# ==================================================
+# Recording State
+# ==================================================
+
+recording_active() {
+    [[ -f "$PID_FILE" ]] || return 1
+
+    local pid
+    pid=$(<"$PID_FILE")
+
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+
+    kill -0 "$pid" 2>/dev/null
+}
+
+check_recording_state() {
+    if [[ -f "$PID_FILE" ]] && ! recording_active; then
+        local temp=""
+
+        [[ -f "$TEMP_FILE" ]] && temp=$(<"$TEMP_FILE")
+
+        rm -f "$PID_FILE" "$TEMP_FILE"
+        recording_indicator_stop
+
+        if [[ -n "$temp" && -s "$temp" ]]; then
+            notify "Recording process ended unexpectedly. Temporary video retained."
+        else
+            [[ -n "$temp" ]] && rm -f "$temp"
+            notify "Recording process is no longer running."
+        fi
+    fi
+}
+
+# ==================================================
+# Filename Handling
+# ==================================================
+
+timestamp() {
+    date '+%Y-%m-%d_%H-%M-%S'
+}
+
+unique_file() {
+    local directory="$1"
+    local name="$2"
+    local extension="$3"
+    local file
+    local count=1
+
+    file="$directory/$name.$extension"
+
+    while [[ -e "$file" ]]; do
+        file="$directory/${name}_${count}.$extension"
+        ((count++))
+    done
+
+    printf '%s\n' "$file"
+}
+
+save_prompt() {
+    local temp="$1"
+    local directory="$2"
+    local extension="$3"
+    local description="$4"
+    local name
+    local destination
+
+    echo
+    read -rp "Enter $description filename (blank = automatic): " name
+
+    if [[ -z "$name" ]]; then
+        name="${description}_$(timestamp)"
+    fi
+
+    name="${name// /_}"
+    name="${name//[^a-zA-Z0-9._-]/_}"
+
+    if [[ "$name" == *.* ]]; then
+        name="${name%.*}"
+    fi
+
+    [[ -n "$name" ]] || name="${description}_$(timestamp)"
+
+    destination=$(unique_file "$directory" "$name" "$extension")
+
+    if mv "$temp" "$destination"; then
+        notify "$description saved: $(basename "$destination")"
+        printf '\nSaved: %s\n' "$destination"
+    else
+        notify "Could not save file."
+        return 1
+    fi
+}
+
+# ==================================================
+# Screenshot
+# ==================================================
+
+screenshot_full() {
+    local temp
+
+    temp=$(mktemp "$SCREENSHOT_DIR/.capture_XXXXXX.png") || return 1
+
+    if import -window root "$temp" &&
+        [[ -s "$temp" ]] &&
+        identify "$temp" >/dev/null 2>&1; then
+
+        save_prompt "$temp" "$SCREENSHOT_DIR" png "screenshot"
+    else
+        rm -f "$temp"
+        notify "Screenshot failed or produced an invalid image."
+        return 1
+    fi
+}
+
+screenshot_region() {
+    local geometry
+    local size offset
+    local width height x y
+    local temp
+
+    geometry=$(slop -f '%wx%h+%x,%y' 2>/dev/null) || return 1
+
+    IFS='+' read -r size offset <<< "$geometry"
+    IFS='x' read -r width height <<< "$size"
+    IFS=',' read -r x y <<< "$offset"
+
+    if [[ ! "$width" =~ ^[0-9]+$ ||
+          ! "$height" =~ ^[0-9]+$ ||
+          ! "$x" =~ ^[0-9]+$ ||
+          ! "$y" =~ ^[0-9]+$ ]]; then
+        notify "Invalid screenshot selection."
+        return 1
+    fi
+
+    temp=$(mktemp "$SCREENSHOT_DIR/.capture_XXXXXX.png") || return 1
+
+    if import -window root \
+        -crop "${width}x${height}+${x}+${y}" \
+        +repage "$temp" &&
+        [[ -s "$temp" ]] &&
+        identify "$temp" >/dev/null 2>&1; then
+
+        save_prompt "$temp" "$SCREENSHOT_DIR" png "screenshot"
+    else
+        rm -f "$temp"
+        notify "Region screenshot failed or produced an invalid image."
+        return 1
+    fi
+}
+
+# ==================================================
+# Audio Selection
+# ==================================================
+
+select_audio() {
+    local choice
+
+    choice=$(
+        printf '%s\n' \
+            "1. Video only" \
+            "2. Video + Desktop Audio" \
+            "3. Video + Microphone" \
+            "4. Video + Desktop Audio + Microphone" |
+        fzf --prompt="Audio Mode > " \
+            --height=40% \
+            --layout=reverse \
+            --margin=5,10 \
+            --border \
+            --header="Select Recording Audio"
+    ) || return 1
+
+    case "$choice" in
+        "1."*) AUDIO_MODE=1 ;;
+        "2."*) AUDIO_MODE=2 ;;
+        "3."*) AUDIO_MODE=3 ;;
+        "4."*) AUDIO_MODE=4 ;;
+        *) return 1 ;;
+    esac
+}
+
+# ==================================================
+# PulseAudio Sources
+# ==================================================
+
+get_audio_sources() {
+    local sink source
+
+    command -v pactl >/dev/null 2>&1 || {
+        notify "pactl is required for audio recording."
+        return 1
+    }
+
+    if ! pactl info >/dev/null 2>&1; then
+        notify "PulseAudio is unavailable."
+        return 1
+    fi
+
+    sink=$(pactl get-default-sink 2>/dev/null)
+    source=$(pactl get-default-source 2>/dev/null)
+
+    [[ -n "$sink" && -n "$source" ]] || {
+        notify "Could not identify audio devices."
+        return 1
+    }
+
+    DESKTOP_SOURCE="${sink}.monitor"
+
+    if [[ "$source" == *.monitor ]]; then
+        source=""
+    fi
+
+    MIC_SOURCE="$source"
+
+    if ((AUDIO_MODE == 2 || AUDIO_MODE == 4)); then
+        if ! pactl list short sources | awk '{print $2}' |
+            grep -Fxq "$DESKTOP_SOURCE"; then
+            notify "Desktop audio monitor not found."
+            return 1
+        fi
+    fi
+
+    if ((AUDIO_MODE == 3 || AUDIO_MODE == 4)); then
+        [[ -n "$MIC_SOURCE" ]] || {
+            notify "No microphone source detected."
+            return 1
+        }
+    fi
+}
+
+# ==================================================
+# Screen Recording
+# ==================================================
+
+start_recording() {
+    local mode="$1"
+    local geometry
+    local resolution
+    local size offset
+    local width height
+    local temp
+    local description="Video only"
+    local video_input=()
+    local audio_input=()
+    local args=()
+    local pid
+    local audio_index
+    local i
+
+    check_recording_state
+
+    if recording_active; then
+        notify "A recording is already running."
+        return 1
+    fi
+
+    select_audio || return 1
+
+    if ((AUDIO_MODE != 1)); then
+        get_audio_sources || return 1
+    fi
+
+    # Video input
+
+    if [[ "$mode" == "region" ]]; then
+        geometry=$(slop -f '%wx%h+%x,%y' 2>/dev/null) || return 1
+
+        IFS='+' read -r size offset <<< "$geometry"
+        IFS='x' read -r width height <<< "$size"
+
+        width=$((width / 2 * 2))
+        height=$((height / 2 * 2))
+
+        if ((width < 2 || height < 2)); then
+            notify "Selected area is too small."
+            return 1
+        fi
+
+        video_input=(
+            -f x11grab
+            -framerate "$FPS"
+            -video_size "${width}x${height}"
+            -i "${DISPLAY}+${offset}"
+        )
+    else
+        resolution=$(xdpyinfo | awk '/dimensions:/ {print $2; exit}')
+
+        [[ -n "$resolution" ]] || {
+            notify "Could not detect screen resolution."
+            return 1
+        }
+
+        video_input=(
+            -f x11grab
+            -framerate "$FPS"
+            -video_size "$resolution"
+            -i "$DISPLAY"
+        )
+    fi
+
+    # Audio input
+
+    if ((AUDIO_MODE == 2 || AUDIO_MODE == 4)); then
+        audio_input+=(
+            -thread_queue_size 1024
+            -f pulse
+            -i "$DESKTOP_SOURCE"
+        )
+        description="Desktop Audio"
+    fi
+
+    if ((AUDIO_MODE == 3 || AUDIO_MODE == 4)); then
+        audio_input+=(
+            -thread_queue_size 1024
+            -f pulse
+            -i "$MIC_SOURCE"
+        )
+
+        if [[ "$description" == "Video only" ]]; then
+            description="Microphone"
+        else
+            description+=" + Microphone"
+        fi
+    fi
+
+    temp=$(mktemp "$RECORDING_DIR/.recording_XXXXXX.mp4") || return 1
+
+    args=(
+        -hide_banner
+        -y
+        "${video_input[@]}"
+        "${audio_input[@]}"
+        -map 0:v:0
+        -c:v libx264
+        -preset ultrafast
+        -crf 23
+        -pix_fmt yuv420p
+    )
+
+    if ((AUDIO_MODE != 1)); then
+        audio_index=1
+
+        for ((i=0; i<${#audio_input[@]}; i++)); do
+            if [[ "${audio_input[$i]}" == "-i" ]]; then
+                args+=(-map "${audio_index}:a:0")
+                ((audio_index++))
+            fi
+        done
+
+        args+=(
+            -c:a aac
+            -b:a 192k
+        )
+    fi
+
+    args+=(
+        -movflags +faststart
+        "$temp"
+    )
+
+    ffmpeg "${args[@]}" >"$LOG_FILE" 2>&1 &
+    pid=$!
+
+    printf '%s\n' "$pid" > "$PID_FILE"
+    printf '%s\n' "$temp" > "$TEMP_FILE"
+
+    sleep 1
+
+    if ! kill -0 "$pid" 2>/dev/null; then
+        rm -f "$PID_FILE" "$TEMP_FILE" "$temp"
+        recording_indicator_stop
+        notify "FFmpeg failed to start. Check $LOG_FILE"
+        return 1
+    fi
+
+    recording_indicator_start
+    notify "Recording started: $description"
+
+    echo
+    echo "Recording started."
+    echo "Audio: $description"
+    echo "Select Stop Recording when finished."
+}
+
+# ==================================================
+# Stop Recording
+# ==================================================
+
+stop_recording() {
+    local pid
+    local temp
+    local count=0
+
+    check_recording_state
+
+    if [[ ! -f "$PID_FILE" ]]; then
+        notify "No active recording found."
+        return 1
+    fi
+
+    pid=$(<"$PID_FILE")
+    temp=$(<"$TEMP_FILE")
+
+    if ! kill -0 "$pid" 2>/dev/null; then
+        rm -f "$PID_FILE" "$TEMP_FILE"
+        recording_indicator_stop
+        notify "Recording process is no longer running."
+        return 1
+    fi
+
+    notify "Stopping recording..."
+
+    kill -INT "$pid" 2>/dev/null
+
+    while kill -0 "$pid" 2>/dev/null && ((count < 60)); do
+        sleep 1
+        ((count++))
+    done
+
+    if kill -0 "$pid" 2>/dev/null; then
+        notify "Recording did not stop. Temporary file retained."
+        return 1
+    fi
+
+    rm -f "$PID_FILE" "$TEMP_FILE"
+
+    recording_indicator_stop
+
+    if [[ ! -s "$temp" ]]; then
+        rm -f "$temp"
+        notify "Recording file is empty."
+        return 1
+    fi
+
+    save_prompt "$temp" "$RECORDING_DIR" mp4 "recording"
+}
+
+# ==================================================
+# Screenshot Menu
+# ==================================================
+
+screenshot_menu() {
+    local choice
+
+    choice=$(
+        printf '%s\n' \
+            "󰹑  Full Screen" \
+            "󰆞  Select Area" \
+            "󰗼  Back" |
+        fzf --prompt="Screenshot > " \
+            --height=40% \
+            --layout=reverse \
+            --margin=5,10 \
+            --border \
+            --header="Screenshot"
+    ) || return
+
+    case "$choice" in
+        "󰹑  Full Screen")
+            screenshot_full
+            ;;
+        "󰆞  Select Area")
+            screenshot_region
+            ;;
+        "󰗼  Back")
+            return
+            ;;
+    esac
+}
+
+# ==================================================
+# Recording Menu
+# ==================================================
+
+recording_menu() {
+    local choice
+
+    while true; do
+        check_recording_state
+
+        choice=$(
+            printf '%s\n' \
+                "󰹑  Full Screen" \
+                "󰆞  Select Area" \
+                "󰓛  Stop Recording" \
+                "󰗼  Back" |
+            fzf --prompt="Screen Recording > " \
+                --height=45% \
+                --layout=reverse \
+                --margin=5,10 \
+                --border \
+                --header="Screen Recording"
+        ) || return
+
+        case "$choice" in
+            "󰹑  Full Screen")
+                start_recording full
+                ;;
+            "󰆞  Select Area")
+                start_recording region
+                ;;
+            "󰓛  Stop Recording")
+                stop_recording
+                ;;
+            "󰗼  Back")
+                return
+                ;;
+        esac
+    done
+}
+
+# ==================================================
+# Main Menu
+# ==================================================
+
+main_menu() {
+    local choice
+
+    while true; do
+        choice=$(
+            printf '%s\n' \
+                "1. 󰹑  Screenshot" \
+                "2. 󰕧  Screen Recording" \
+                "3. 󰗼  Exit" |
+            fzf --prompt="Capture > " \
+                --height=40% \
+                --layout=reverse \
+                --margin=5,10 \
+                --border \
+                --header="Screenshot & Screen Recording"
+        ) || break
+
+        case "$choice" in
+            "1. 󰹑  Screenshot")
+                screenshot_menu
+                ;;
+            "2. 󰕧  Screen Recording")
+                recording_menu
+                ;;
+            "3. 󰗼  Exit")
+                break
+                ;;
+        esac
+    done
+}
+
+# ==================================================
+# Start
+# ==================================================
+
+check_dependencies
+check_recording_state
+main_menu
+
+exit 0

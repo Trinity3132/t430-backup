@@ -1,0 +1,657 @@
+#!/usr/bin/env bash
+
+# ============================================================
+# MPVCTL
+# Void Linux / DWM / st / fzf / MPV
+# ============================================================
+
+set -u
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+SCRIPT_NAME="mpvctl"
+
+MPV_CONFIG="$HOME/.config/mpv/mpv.conf"
+MPV_LOG="$HOME/.local/state/mpvctl/mpv.log"
+STATE_DIR="$HOME/.local/state/mpvctl"
+PID_DIR="$STATE_DIR/pids"
+
+# Starting locations for directory navigation.
+MEDIA_ROOTS=(
+    "$HOME/Downloads"
+    "$HOME/personal_space/videos"
+    "/mnt"
+)
+
+# Supported media extensions.
+MEDIA_EXTENSIONS=(
+    mkv mp4 avi mov webm flv m4v mpg mpeg
+    mp3 flac wav m4a ogg opus aac wma
+)
+
+# TokyoNight fzf colors.
+export FZF_DEFAULT_OPTS="
+    --layout=reverse
+    --height=80%
+    --margin=5%,10%
+    --border=rounded
+    --info=inline-right
+    --prompt='󰍉 '
+    --pointer='󰜴'
+    --marker='󰄬'
+    --color=fg:#c0caf5,bg:#1a1b26
+    --color=hl:#7aa2f7,fg+:#c0caf5,bg+:#292e42
+    --color=hl+:#7dcfff,info:#7aa2f7
+    --color=prompt:#bb9af7,pointer:#7dcfff
+    --color=marker:#9ece6a,spinner:#bb9af7
+    --color=header:#7aa2f7,border:#3b4261
+    --color=scrollbar:#3b4261
+"
+
+# ============================================================
+# ICONS
+# ============================================================
+
+ICON_PLAY="󰐊 "
+ICON_FOLDER="󰉋 "
+ICON_LIST="󰲹 "
+ICON_STOP="󰓛 "
+ICON_INFO="󰋼 "
+ICON_SETTINGS="󰒓 "
+ICON_EXIT="󰗼 "
+
+# ============================================================
+# INITIALIZATION
+# ============================================================
+
+mkdir -p "$STATE_DIR" "$PID_DIR"
+touch "$MPV_LOG"
+
+# ============================================================
+# NOTIFICATIONS
+# ============================================================
+
+notify_user() {
+    local title="$1"
+    local message="$2"
+
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send "$title" "$message" 2>/dev/null || true
+    fi
+}
+
+info() {
+    printf '\033[1;36m%s\033[0m %s\n' "$ICON_INFO" "$1"
+}
+
+success() {
+    printf '\033[1;32m%s\033[0m %s\n' "󰄬" "$1"
+}
+
+warning() {
+    printf '\033[1;33m%s\033[0m %s\n' "󰀦" "$1"
+}
+
+error() {
+    printf '\033[1;31m%s\033[0m %s\n' "󰅚" "$1"
+}
+
+# ============================================================
+# DEPENDENCY CHECK
+# ============================================================
+
+check_dependencies() {
+    local missing=0
+    local command_name
+
+    for command_name in fzf find sort mpv; do
+        if ! command -v "$command_name" >/dev/null 2>&1; then
+            error "Missing dependency: $command_name"
+            missing=1
+        fi
+    done
+
+    if ((missing)); then
+        return 1
+    fi
+}
+
+# ============================================================
+# MEDIA DISCOVERY
+# ============================================================
+
+# Find media files directly inside a directory.
+# Subdirectories are browsed separately.
+
+find_media() {
+    local root="$1"
+    local ext
+    local -a predicates=()
+
+    [[ -d "$root" ]] || return 0
+
+    for ext in "${MEDIA_EXTENSIONS[@]}"; do
+        if ((${#predicates[@]})); then
+            predicates+=(-o)
+        fi
+
+        predicates+=(-iname "*.$ext")
+    done
+
+    find -L "$root" \
+        -maxdepth 1 \
+        -type f \
+        \( "${predicates[@]}" \) \
+        -print0 2>/dev/null |
+        sort -zu
+}
+
+# ============================================================
+# MPV PROCESS MANAGEMENT
+# ============================================================
+
+is_managed_mpv() {
+    local pid="$1"
+
+    [[ -r "/proc/$pid/cmdline" ]] || return 1
+
+    # Only recognize MPV processes launched with our
+    # --no-terminal option.
+    tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null |
+        grep -Fxq -- "--no-terminal"
+}
+
+prune_pid_files() {
+    local pid_file
+    local pid
+
+    for pid_file in "$PID_DIR"/*; do
+        [[ -f "$pid_file" ]] || continue
+
+        pid="${pid_file##*/}"
+
+        if ! [[ "$pid" =~ ^[0-9]+$ ]] ||
+           ! kill -0 "$pid" 2>/dev/null ||
+           ! is_managed_mpv "$pid"; then
+            rm -f -- "$pid_file"
+        fi
+    done
+}
+
+mpv_running() {
+    prune_pid_files
+    compgen -G "$PID_DIR/*" >/dev/null
+}
+
+# ============================================================
+# PLAY MEDIA
+# ============================================================
+
+play_files() {
+    if (($# == 0)); then
+        warning "No media files selected."
+        return 1
+    fi
+
+    local file
+    local count=$#
+    local first_file="$1"
+    local pid
+
+    for file in "$@"; do
+        if [[ ! -f "$file" ]]; then
+            error "File not found: $file"
+            return 1
+        fi
+    done
+
+    info "Launching MPV..."
+
+    nohup mpv --no-terminal "$@" \
+        >> "$MPV_LOG" 2>&1 </dev/null &
+
+    pid=$!
+
+    sleep 0.2
+
+    if ! kill -0 "$pid" 2>/dev/null; then
+        error "MPV failed to start. Check the log:"
+        printf '%s\n' "$MPV_LOG"
+        notify_user "MPV Error" "Failed to launch MPV."
+        return 1
+    fi
+
+    printf '%s\n' "$pid" > "$PID_DIR/$pid"
+    disown "$pid" 2>/dev/null || true
+
+    success "MPV launched successfully."
+
+    if ((count == 1)); then
+        notify_user "MPV Player" "Playing: $(basename "$first_file")"
+    else
+        notify_user "MPV Playlist" "$count media files queued."
+    fi
+}
+
+play_file() {
+    play_files "$1"
+}
+
+# ============================================================
+# BROWSE CURRENT DIRECTORY
+# ============================================================
+
+browse_current_directory() {
+    local selected=""
+
+    if [[ ! -d "$PWD" ]]; then
+        error "Current directory is unavailable."
+        return 1
+    fi
+
+    selected=""
+
+    IFS= read -r -d '' selected < <(
+        find_media "$PWD" |
+            fzf --read0 --print0 \
+                --prompt="󰐊 Current directory > " \
+                --header="Location: $PWD" \
+                --preview='file --brief -- {} 2>/dev/null' \
+                --preview-window=up:3:wrap
+    ) || true
+
+    [[ -n "$selected" ]] || return 0
+
+    play_file "$selected"
+}
+
+# ============================================================
+# SELECT STARTING MEDIA DIRECTORY
+# ============================================================
+
+select_starting_directory() {
+    local root
+    local selected=""
+
+    selected=""
+
+    IFS= read -r -d '' selected < <(
+        for root in "${MEDIA_ROOTS[@]}"; do
+            [[ -d "$root" ]] || continue
+            printf '%s\t%s\0' "$root" "$root"
+        done |
+            fzf --read0 --print0 \
+                --delimiter=$'\t' \
+                --with-nth=2.. \
+                --prompt="󰉋 Media locations > " \
+                --header="Choose a starting directory"
+    ) || true
+
+    [[ -n "$selected" ]] || return 1
+
+    printf '%s' "${selected%%$'\t'*}"
+}
+
+# ============================================================
+# DIRECTORY NAVIGATION
+# ============================================================
+
+browse_directory_tree() {
+    local current="$1"
+    local selected=""
+    local directory
+    local display_name
+
+    while [[ -d "$current" ]]; do
+        selected=""
+
+        IFS= read -r -d '' selected < <(
+            {
+                printf '%s\t%s\0' "@PARENT@" "../"
+                printf '%s\t%s\0' "@SELECT@" "[ Select this directory ]"
+
+                while IFS= read -r -d '' directory; do
+                    display_name="$(basename "$directory")"
+                    printf '%s\t%s/\0' "$directory" "$display_name"
+                done < <(
+                    find -L "$current" \
+                        -mindepth 1 \
+                        -maxdepth 1 \
+                        -type d \
+                        -print0 2>/dev/null |
+                        sort -z
+                )
+            } |
+                fzf --read0 --print0 \
+                    --delimiter=$'\t' \
+                    --with-nth=2.. \
+                    --prompt="󰉋 Directories > " \
+                    --header="Current location: $current"
+        ) || true
+
+        [[ -n "$selected" ]] || return 0
+
+        selected="${selected%%$'\t'*}"
+
+        case "$selected" in
+            "@PARENT@")
+                current="$(dirname "$current")"
+                ;;
+
+            "@SELECT@")
+                browse_media_files "$current"
+                return 0
+                ;;
+
+            *)
+                if [[ -d "$selected" ]]; then
+                    current="$selected"
+                fi
+                ;;
+        esac
+    done
+
+    warning "Directory is no longer available."
+}
+
+# ============================================================
+# BROWSE MEDIA FILES IN SELECTED DIRECTORY
+# ============================================================
+
+browse_media_files() {
+    local directory="$1"
+    local selected=""
+
+    if [[ ! -d "$directory" ]]; then
+        error "Directory not found: $directory"
+        return 1
+    fi
+
+    selected=""
+
+    IFS= read -r -d '' selected < <(
+        find_media "$directory" |
+            fzf --read0 --print0 \
+                --prompt="󰐊 Select media > " \
+                --header="Media in: $directory" \
+                --preview='file --brief -- {} 2>/dev/null' \
+                --preview-window=up:3:wrap
+    ) || true
+
+    [[ -n "$selected" ]] || return 0
+
+    play_file "$selected"
+}
+
+# ============================================================
+# OPEN MEDIA DIRECTORY
+# ============================================================
+
+open_media_directory() {
+    local starting_directory
+
+    starting_directory="$(select_starting_directory)" || return 0
+
+    [[ -d "$starting_directory" ]] || {
+        error "Selected directory is unavailable."
+        return 1
+    }
+
+    browse_directory_tree "$starting_directory"
+}
+
+# ============================================================
+# CREATE PLAYLIST
+# ============================================================
+
+play_playlist() {
+    local -a selected=()
+
+    mapfile -d '' -t selected < <(
+        find_media "$PWD" |
+            fzf --read0 --print0 --multi \
+                --prompt="󰲹 Create playlist > " \
+                --header="Location: $PWD | TAB to select multiple files" \
+                --preview='file --brief -- {} 2>/dev/null' \
+                --preview-window=up:3:wrap
+    )
+
+    if ((${#selected[@]} == 0)); then
+        warning "No files selected."
+        return 0
+    fi
+
+    play_files "${selected[@]}"
+}
+
+# ============================================================
+# STOP MPV
+# ============================================================
+
+stop_mpv() {
+    local pid_file
+    local pid
+    local stopped=0
+
+    prune_pid_files
+
+    if ! compgen -G "$PID_DIR/*" >/dev/null; then
+        warning "No MPV sessions launched by mpvctl are running."
+        return 0
+    fi
+
+    info "Stopping mpvctl-managed MPV sessions..."
+
+    for pid_file in "$PID_DIR"/*; do
+        [[ -f "$pid_file" ]] || continue
+
+        pid="${pid_file##*/}"
+
+        if is_managed_mpv "$pid"; then
+            kill -TERM "$pid" 2>/dev/null || true
+            ((stopped += 1))
+        fi
+
+        rm -f -- "$pid_file"
+    done
+
+    if ((stopped)); then
+        success "Stop signal sent to $stopped MPV session(s)."
+        notify_user "MPV Player" "Playback stopped."
+    else
+        warning "No active managed MPV sessions found."
+    fi
+}
+
+# ============================================================
+# MPV STATUS
+# ============================================================
+
+show_status() {
+    local pid_file
+    local pid
+    local found=0
+
+    prune_pid_files
+
+    printf '\n'
+    printf '  MPV Controller Status\n'
+    printf '  ---------------------\n'
+
+    for pid_file in "$PID_DIR"/*; do
+        [[ -f "$pid_file" ]] || continue
+
+        pid="${pid_file##*/}"
+
+        if is_managed_mpv "$pid"; then
+            printf '  󰐊 MPV running | PID: %s\n' "$pid"
+            ((found += 1))
+        fi
+    done
+
+    if ((found == 0)); then
+        printf '  󰓛 No managed MPV session running.\n'
+    fi
+
+    printf '\n'
+    printf '  Log: %s\n' "$MPV_LOG"
+    printf '\n'
+}
+
+# ============================================================
+# EDIT MPV CONFIGURATION
+# ============================================================
+
+open_config() {
+    local editor="${EDITOR:-nvim}"
+
+    if [[ ! -f "$MPV_CONFIG" ]]; then
+        warning "MPV configuration not found."
+        return 1
+    fi
+
+    "$editor" "$MPV_CONFIG"
+}
+
+# ============================================================
+# MAIN MENU
+# ============================================================
+
+main_menu() {
+    local choice
+
+    while true; do
+        choice="$(
+            printf '%s\n' \
+                "$ICON_PLAY  Play from current directory" \
+                "$ICON_FOLDER  Open media directory" \
+                "$ICON_LIST  Create playlist from current directory" \
+                "$ICON_STOP  Stop MPV" \
+                "$ICON_INFO  MPV status" \
+                "$ICON_SETTINGS  Edit MPV configuration" \
+                "$ICON_EXIT  Exit" |
+                fzf --prompt="MPV Controller > " \
+                    --header="MPVCTL | Void Linux"
+        )" || return 0
+
+        case "$choice" in
+            "$ICON_PLAY"*)
+                browse_current_directory
+                ;;
+
+            "$ICON_FOLDER"*)
+                open_media_directory
+                ;;
+
+            "$ICON_LIST"*)
+                play_playlist
+                ;;
+
+            "$ICON_STOP"*)
+                stop_mpv
+                ;;
+
+            "$ICON_INFO"*)
+                show_status
+                ;;
+
+            "$ICON_SETTINGS"*)
+                open_config
+                ;;
+
+            "$ICON_EXIT"*)
+                return 0
+                ;;
+        esac
+    done
+}
+
+# ============================================================
+# HELP
+# ============================================================
+
+show_help() {
+    cat <<EOF
+
+MPVCTL - Terminal Media Controller
+
+Usage:
+    mpvctl                  Browse current directory
+    mpvctl menu             Open main menu
+    mpvctl play FILE        Play a media file
+    mpvctl browse           Browse current directory
+    mpvctl directory        Navigate media directories
+    mpvctl playlist         Create playlist from current directory
+    mpvctl stop             Stop mpvctl-managed MPV sessions
+    mpvctl status           Show MPV status
+    mpvctl config           Edit MPV configuration
+    mpvctl --help           Show this help
+
+Directory navigation starts from:
+    ~/Downloads
+    ~/personal_space/videos
+    /mnt
+
+EOF
+}
+
+# ============================================================
+# COMMAND DISPATCH
+# ============================================================
+
+main() {
+    check_dependencies || exit 1
+
+case "${1:-menu}" in
+        menu)
+            main_menu
+            ;;
+
+        play)
+            shift
+            if (($# == 0)); then
+                error "Usage: mpvctl play FILE"
+                exit 1
+            fi
+            play_files "$@"
+            ;;
+
+        browse)
+            browse_current_directory
+            ;;
+
+        directory)
+            open_media_directory
+            ;;
+
+        playlist)
+            play_playlist
+            ;;
+
+        stop)
+            stop_mpv
+            ;;
+
+        status)
+            show_status
+            ;;
+
+        config)
+            open_config
+            ;;
+
+        --help|-h|help)
+            show_help
+            ;;
+
+        *)
+            error "Unknown command: $1"
+            show_help
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

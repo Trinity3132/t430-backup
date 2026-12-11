@@ -1,0 +1,17 @@
+#!/bin/bash
+
+remaps &
+
+feh --no-fehbg --bg-fill $HOME/.local/share/wallpapers/backiee-282902-landscape.jpg &
+
+pulseaudio --check || pulseaudio --start &
+
+volumewatch &
+
+dunst &
+
+dwmblocks &
+
+wifi_off &
+
+exec dbus-run-session dwm

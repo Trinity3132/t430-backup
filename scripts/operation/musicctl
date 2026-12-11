@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+
+# ============================================================
+# Music Controller
+# Void Linux | runit | DWM | st | rmpc | MPD
+# ============================================================
+
+set -u
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+MPD_CONFIG="$HOME/.config/mpd/mpd.conf"
+MPD_HOST="127.0.0.1"
+MPD_PORT="6600"
+MPD_LOG="$HOME/.local/state/mpd/mpd.log"
+
+# Nerd Font icons
+ICON_PLAY="󰐊"
+ICON_STOP="󰓛"
+ICON_INFO="󰋼"
+ICON_ERROR="󰅙"
+
+# Tracks whether this script started MPD
+STARTED_BY_SCRIPT=0
+CLEANUP_DONE=0
+
+# ============================================================
+# DEPENDENCIES
+# ============================================================
+
+for cmd in mpd mpc rmpc; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        printf '%s Missing dependency: %s\n' "$ICON_ERROR" "$cmd"
+        exit 1
+    fi
+done
+
+# ============================================================
+# MPD CONNECTION
+# ============================================================
+
+mpd_ready() {
+    mpc -h "$MPD_HOST" -p "$MPD_PORT" status >/dev/null 2>&1
+}
+
+# ============================================================
+# START MPD
+# ============================================================
+
+start_mpd() {
+    if mpd_ready; then
+        printf '%s MPD is already running.\n' "$ICON_INFO"
+        return 0
+    fi
+
+    printf '%s Starting MPD...\n' "$ICON_PLAY"
+
+    if ! mpd "$MPD_CONFIG"; then
+        printf '%s Failed to execute MPD.\n' "$ICON_ERROR"
+        return 1
+    fi
+
+    # Wait up to 5 seconds for MPD
+    for _ in {1..25}; do
+        if mpd_ready; then
+            STARTED_BY_SCRIPT=1
+            printf '%s MPD started successfully.\n' "$ICON_PLAY"
+            return 0
+        fi
+        sleep 0.2
+    done
+
+    printf '%s Failed to start MPD.\n' "$ICON_ERROR"
+    printf 'Check log: %s\n' "$MPD_LOG"
+    return 1
+}
+
+# ============================================================
+# STOP MPD
+# ============================================================
+
+stop_mpd() {
+    if ! mpd_ready; then
+        printf '%s MPD is not running.\n' "$ICON_INFO"
+        return 0
+    fi
+
+    printf '%s Stopping MPD...\n' "$ICON_STOP"
+
+    if ! mpd --kill; then
+        printf '%s Failed to stop MPD.\n' "$ICON_ERROR"
+        return 1
+    fi
+
+    for _ in {1..25}; do
+        if ! mpd_ready; then
+            printf '%s MPD stopped successfully.\n' "$ICON_STOP"
+            return 0
+        fi
+        sleep 0.2
+    done
+
+    printf '%s MPD may still be running.\n' "$ICON_ERROR"
+    return 1
+}
+
+# ============================================================
+# AUTOMATIC CLEANUP
+# ============================================================
+
+cleanup() {
+    # Prevent cleanup from running more than once
+    (( CLEANUP_DONE )) && return
+    CLEANUP_DONE=1
+
+    # Only stop MPD if this script started it
+    if (( STARTED_BY_SCRIPT )); then
+        printf '\n%s Closing music session...\n' "$ICON_INFO"
+        stop_mpd
+    fi
+}
+
+handle_signal() {
+    local signal="$1"
+
+    # Disable signal traps while cleaning up
+    trap - EXIT HUP INT TERM
+
+    cleanup
+
+    case "$signal" in
+        HUP)  exit 129 ;;
+        INT)  exit 130 ;;
+        TERM) exit 143 ;;
+    esac
+}
+
+# ============================================================
+# OPEN PLAYER
+# ============================================================
+
+open_player() {
+    # Install cleanup handlers before starting MPD
+    trap cleanup EXIT
+    trap 'handle_signal HUP' HUP
+    trap 'handle_signal INT' INT
+    trap 'handle_signal TERM' TERM
+
+    start_mpd || return 1
+
+    printf '%s Opening rmpc...\n' "$ICON_PLAY"
+
+    # Do not use exec here.
+    # The script must remain alive to clean up MPD
+    # when rmpc exits.
+    rmpc
+}
+
+# ============================================================
+# STATUS
+# ============================================================
+
+status_mpd() {
+    if mpd_ready; then
+        printf '%s MPD is running.\n' "$ICON_PLAY"
+        mpc -h "$MPD_HOST" -p "$MPD_PORT" status
+    else
+        printf '%s MPD is stopped.\n' "$ICON_STOP"
+    fi
+}
+
+# ============================================================
+# COMMAND INTERFACE
+# ============================================================
+
+case "${1:-open}" in
+    open|play)
+        open_player
+        ;;
+    start)
+        start_mpd
+        ;;
+    stop)
+        stop_mpd
+        ;;
+    restart)
+        stop_mpd
+        sleep 1
+        start_mpd
+        ;;
+    status)
+        status_mpd
+        ;;
+    *)
+        printf 'Usage: musicctl {open|start|stop|restart|status}\n'
+        exit 1
+        ;;
+esac

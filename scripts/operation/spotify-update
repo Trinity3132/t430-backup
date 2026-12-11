@@ -1,0 +1,519 @@
+#!/bin/bash
+
+# Spotify updater for Void Linux / xbps-src
+# Repository: ~/.local/src/void-packages
+# Package:    spotify
+#
+# Updates:
+#   - Spotify version
+#   - Spotify sub-version
+#   - x86_64 SHA256 checksum
+#   - builds the package with xbps-src
+#   - installs the resulting package
+
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+REPO="$HOME/.local/src/void-packages"
+TEMPLATE="$REPO/srcpkgs/spotify/template"
+PKGNAME="spotify"
+
+# ---------------------------------------------------------------------------
+# Colors
+# ---------------------------------------------------------------------------
+
+if [[ -t 1 ]]; then
+    GREEN='\033[1;32m'
+    YELLOW='\033[1;33m'
+    RED='\033[1;31m'
+    BLUE='\033[1;34m'
+    RESET='\033[0m'
+else
+    GREEN=''
+    YELLOW=''
+    RED=''
+    BLUE=''
+    RESET=''
+fi
+
+info() {
+    printf "${BLUE}==>${RESET} %s\n" "$*"
+}
+
+success() {
+    printf "${GREEN}✓${RESET} %s\n" "$*"
+}
+
+warning() {
+    printf "${YELLOW}⚠${RESET} %s\n" "$*"
+}
+
+error() {
+    printf "${RED}✗${RESET} %s\n" "$*" >&2
+}
+
+die() {
+    error "$*"
+    exit 1
+}
+
+# ---------------------------------------------------------------------------
+# Required commands
+# ---------------------------------------------------------------------------
+
+for cmd in curl sha256sum git python3 awk sed sort xbps-query; do
+    command -v "$cmd" >/dev/null 2>&1 ||
+        die "$cmd is required."
+done
+
+# ---------------------------------------------------------------------------
+# Check Void packages repository
+# ---------------------------------------------------------------------------
+
+[[ -d "$REPO" ]] ||
+    die "Void packages repository not found: $REPO"
+
+[[ -f "$REPO/xbps-src" ]] ||
+    die "xbps-src not found: $REPO/xbps-src"
+
+[[ -f "$TEMPLATE" ]] ||
+    die "Spotify template not found: $TEMPLATE"
+
+cd "$REPO"
+
+[[ "$(uname -m)" == "x86_64" ]] ||
+    die "This script currently supports x86_64 only."
+
+# ---------------------------------------------------------------------------
+# Check template modifications
+# ---------------------------------------------------------------------------
+
+if ! git diff --quiet -- "$TEMPLATE"; then
+    warning "spotify/template already contains local changes."
+    printf "\n"
+
+    git diff -- "$TEMPLATE"
+
+    printf "\n"
+    read -rp "Continue and modify the template? [y/N] " answer
+
+    [[ "$answer" =~ ^[Yy]$ ]] ||
+        die "Aborted."
+fi
+
+# ---------------------------------------------------------------------------
+# Get installed Spotify version
+# ---------------------------------------------------------------------------
+
+installed_version="not installed"
+
+if xbps-query -p pkgver "$PKGNAME" >/dev/null 2>&1; then
+    installed_pkgver="$(xbps-query -p pkgver "$PKGNAME")"
+
+    installed_version="${installed_pkgver#"$PKGNAME"-}"
+    installed_version="${installed_version%_*}"
+fi
+
+# ---------------------------------------------------------------------------
+# Get current template version
+# ---------------------------------------------------------------------------
+
+template_version="$(
+    awk -F= '
+        /^version=/ {
+            gsub(/"/, "", $2)
+            print $2
+            exit
+        }
+    ' "$TEMPLATE"
+)"
+
+template_subver="$(
+    awk -F= '
+        /^_subver=/ {
+            gsub(/"/, "", $2)
+            print $2
+            exit
+        }
+    ' "$TEMPLATE"
+)"
+
+[[ -n "$template_version" ]] ||
+    die "Could not determine Spotify template version."
+
+[[ -n "$template_subver" ]] ||
+    die "Could not determine Spotify template sub-version."
+
+template_full_version="${template_version}.${template_subver}"
+
+# ---------------------------------------------------------------------------
+# Get latest Spotify Stable version
+# ---------------------------------------------------------------------------
+
+info "Checking Spotify Stable..."
+
+packages_url="https://repository.spotify.com/dists/stable/non-free/binary-amd64/Packages"
+
+package_data="$(curl -fsSL "$packages_url")"
+
+latest_full_version="$(
+    printf '%s\n' "$package_data" |
+        awk '
+            /^Package: spotify-client$/ {
+                found=1
+                next
+            }
+
+            found && /^Version:/ {
+                print $2
+                exit
+            }
+        ' |
+        sed 's/^1://'
+)"
+
+latest_filename="$(
+    printf '%s\n' "$package_data" |
+        awk '
+            /^Package: spotify-client$/ {
+                found=1
+                next
+            }
+
+            found && /^Filename:/ {
+                print $2
+                exit
+            }
+        '
+)"
+
+latest_checksum="$(
+    printf '%s\n' "$package_data" |
+        awk '
+            /^Package: spotify-client$/ {
+                found=1
+                next
+            }
+
+            found && /^SHA256:/ {
+                print $2
+                exit
+            }
+        '
+)"
+
+[[ -n "$latest_full_version" ]] ||
+    die "Could not determine the latest Spotify version."
+
+[[ -n "$latest_filename" ]] ||
+    die "Could not determine the Spotify download filename."
+
+[[ "$latest_checksum" =~ ^[0-9a-fA-F]{64}$ ]] ||
+    die "Could not determine a valid Spotify SHA256 checksum."
+
+# ---------------------------------------------------------------------------
+# Parse Spotify version
+#
+# Example:
+#
+#   1.2.95.453.g0eeebbed
+#
+# becomes:
+#
+#   version = 1.2.95
+#   _subver = 453.g0eeebbed
+# ---------------------------------------------------------------------------
+
+spotify_version="${latest_full_version%%.*.*.*}"
+
+# More reliable extraction using Python.
+read -r spotify_version spotify_subver < <(
+    python3 - "$latest_full_version" <<'PY'
+import sys
+
+version = sys.argv[1]
+parts = version.split(".")
+
+if len(parts) < 4:
+    raise SystemExit("Invalid Spotify version: " + version)
+
+base = ".".join(parts[:3])
+sub = ".".join(parts[3:])
+
+print(base, sub)
+PY
+)
+
+[[ -n "$spotify_version" ]] ||
+    die "Could not parse Spotify version."
+
+[[ -n "$spotify_subver" ]] ||
+    die "Could not parse Spotify sub-version."
+
+# ---------------------------------------------------------------------------
+# Compare versions
+# ---------------------------------------------------------------------------
+
+printf "\n"
+printf "Installed:  %s\n" "$installed_version"
+printf "Template:   %s\n" "$template_full_version"
+printf "Spotify:    %s\n" "$latest_full_version"
+printf "\n"
+
+if [[ "$latest_full_version" == "$template_full_version" ]]; then
+    success "Spotify template is already up to date."
+    exit 0
+fi
+
+# Protect against the upstream repository reporting an older version.
+if [[ "$latest_full_version" != "$template_full_version" ]]; then
+    if [[ "$(printf '%s\n' "$template_full_version" "$latest_full_version" | sort -V | tail -n1)" == "$template_full_version" ]]; then
+        warning "Upstream Spotify version is not newer than the template."
+        printf "Template: %s\n" "$template_full_version"
+        printf "Upstream: %s\n" "$latest_full_version"
+        exit 0
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Download Spotify package
+# ---------------------------------------------------------------------------
+
+deb_name="$(basename "$latest_filename")"
+
+deb_url="https://repository.spotify.com/$latest_filename"
+
+tmpdir="$(mktemp -d)"
+
+cleanup() {
+    rm -rf "$tmpdir"
+}
+
+trap cleanup EXIT
+
+deb_file="$tmpdir/$deb_name"
+
+info "Downloading $deb_name..."
+
+curl -fL --progress-bar \
+    -o "$deb_file" \
+    "$deb_url"
+
+[[ -s "$deb_file" ]] ||
+    die "Downloaded Spotify package is empty."
+
+# ---------------------------------------------------------------------------
+# Calculate SHA256
+# ---------------------------------------------------------------------------
+
+new_checksum="$(
+    sha256sum "$deb_file" |
+        awk '{print $1}'
+)"
+
+[[ "$new_checksum" == "$latest_checksum" ]] ||
+    die "Spotify SHA256 verification failed."
+
+success "Spotify package SHA256 verified."
+
+# ---------------------------------------------------------------------------
+# Backup template
+# ---------------------------------------------------------------------------
+
+timestamp="$(date +%Y%m%d-%H%M%S)"
+backup="$TEMPLATE.bak.$timestamp"
+
+cp -a "$TEMPLATE" "$backup"
+
+success "Template backup created:"
+printf "  %s\n" "$backup"
+
+# ---------------------------------------------------------------------------
+# Update version
+# ---------------------------------------------------------------------------
+
+info "Updating Spotify version..."
+
+sed -i \
+    "s/^version=.*/version=${spotify_version}/" \
+    "$TEMPLATE"
+
+sed -i \
+    "s/^_subver=.*/_subver=${spotify_subver}/" \
+    "$TEMPLATE"
+
+# ---------------------------------------------------------------------------
+# Update checksum
+# ---------------------------------------------------------------------------
+
+info "Updating Spotify checksum..."
+
+python3 - "$TEMPLATE" "$new_checksum" <<'PY'
+import re
+import sys
+
+template = sys.argv[1]
+new_checksum = sys.argv[2]
+
+with open(template, "r", encoding="utf-8") as f:
+    data = f.read()
+
+pattern = re.compile(
+    r'(^[ \t]*checksum=)[0-9a-fA-F]{64}',
+    re.MULTILINE
+)
+
+match = pattern.search(data)
+
+if not match:
+    raise SystemExit(
+        "ERROR: Could not locate Spotify checksum."
+    )
+
+data = (
+    data[:match.start()]
+    + match.group(1)
+    + new_checksum
+    + data[match.end():]
+)
+
+with open(template, "w", encoding="utf-8") as f:
+    f.write(data)
+
+print("New Spotify checksum:")
+print(new_checksum)
+PY
+
+# ---------------------------------------------------------------------------
+# Verify template
+# ---------------------------------------------------------------------------
+
+actual_version="$(
+    awk -F= '
+        /^version=/ {
+            gsub(/"/, "", $2)
+            print $2
+            exit
+        }
+    ' "$TEMPLATE"
+)"
+
+actual_subver="$(
+    awk -F= '
+        /^_subver=/ {
+            gsub(/"/, "", $2)
+            print $2
+            exit
+        }
+    ' "$TEMPLATE"
+)"
+
+actual_checksum="$(
+    awk -F= '
+        /^checksum=/ {
+            print $2
+            exit
+        }
+    ' "$TEMPLATE"
+)"
+
+[[ "$actual_version" == "$spotify_version" ]] ||
+    die "Spotify version verification failed."
+
+[[ "$actual_subver" == "$spotify_subver" ]] ||
+    die "Spotify sub-version verification failed."
+
+[[ "$actual_checksum" == "$new_checksum" ]] ||
+    die "Spotify checksum verification failed."
+
+success "Spotify template updated successfully."
+
+# ---------------------------------------------------------------------------
+# Show diff
+# ---------------------------------------------------------------------------
+
+printf "\n"
+info "Template changes:"
+
+git diff -- "$TEMPLATE"
+
+printf "\n"
+
+# ---------------------------------------------------------------------------
+# Build
+# ---------------------------------------------------------------------------
+
+info "Building Spotify..."
+
+./xbps-src pkg "$PKGNAME"
+
+success "Spotify package built successfully."
+
+# ---------------------------------------------------------------------------
+# Locate package repository
+# ---------------------------------------------------------------------------
+
+repo_dir="$REPO/hostdir/binpkgs/nonfree"
+
+[[ -d "$repo_dir" ]] ||
+    die "Package repository not found: $repo_dir"
+
+# ---------------------------------------------------------------------------
+# Install
+# ---------------------------------------------------------------------------
+
+info "Installing Spotify..."
+
+sudo xbps-install \
+    --repository="$repo_dir" \
+    "$PKGNAME"
+
+# ---------------------------------------------------------------------------
+# Verify installation
+# ---------------------------------------------------------------------------
+
+printf "\n"
+info "Verifying installation..."
+
+spotify_binary=""
+
+if command -v spotify >/dev/null 2>&1; then
+    spotify_binary="spotify"
+fi
+
+if [[ -n "$spotify_binary" ]]; then
+    installed_output="$(
+        "$spotify_binary" --version 2>/dev/null || true
+    )
+
+    printf "%s\n" "$installed_output"
+fi
+
+installed_pkgver="$(xbps-query -p pkgver "$PKGNAME" 2>/dev/null || true)"
+
+printf "Installed package: %s\n" "$installed_pkgver"
+
+if [[ "$installed_pkgver" == "$PKGNAME-$spotify_version"* ]]; then
+    success "Spotify $spotify_version is installed."
+else
+    warning "Spotify installed, but package version differs from expected."
+fi
+
+# ---------------------------------------------------------------------------
+# Final information
+# ---------------------------------------------------------------------------
+
+printf "\n"
+success "Spotify update complete."
+
+printf "\n"
+info "Template:"
+printf "  %s\n" "$TEMPLATE"
+
+info "Backup:"
+printf "  %s\n" "$backup"
+
+printf "\n"

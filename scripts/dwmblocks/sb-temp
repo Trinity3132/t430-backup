@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+
+TEMP=$(sensors coretemp-isa-0000 | awk '/Package id 0:/ {print $4; exit}')
+
+printf ' | : %s\n' "${TEMP:-N/A}"

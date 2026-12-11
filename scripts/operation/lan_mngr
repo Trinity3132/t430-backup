@@ -1,0 +1,110 @@
+#!/bin/sh
+
+LAN_IFACE="enp0s25"   # set manually for stability
+
+# ========= SUDO KEEP ALIVE =========
+sudo -v
+while true; do sudo -n true; sleep 60; kill -0 "$$" || exit; done 2>/dev/null &
+
+# ========= VIEW FUNCTION =========
+view() {
+    bat --paging=always --style=plain --color=always
+}
+
+# ========= MAIN LOOP =========
+while true; do
+    CHOICE=$(printf \
+"Status
+Enable (Hardware)
+Disable (Hardware)
+Renew DHCP
+Release DHCP
+Enable dhcpcd
+Disable dhcpcd
+Restart dhcpcd
+Check dhcpcd status
+Driver Reset (Advanced)
+Quit" | fzf --prompt="LAN [$LAN_IFACE] > ")
+
+    case "$CHOICE" in
+
+# =========================================
+    "Status")
+        {
+            echo "===== INTERFACE ====="
+            ip addr show "$LAN_IFACE"
+
+            echo
+            echo "===== ROUTE ====="
+            ip route | grep "$LAN_IFACE"
+
+            echo
+            echo "===== LINK STATE ====="
+            echo "State   : $(bat /sys/class/net/$LAN_IFACE/operstate)"
+            [ -f /sys/class/net/$LAN_IFACE/carrier ] && \
+                echo "Carrier : $(bat /sys/class/net/$LAN_IFACE/carrier)"
+
+            [ -f /sys/class/net/$LAN_IFACE/speed ] && \
+                echo "Speed   : $(bat /sys/class/net/$LAN_IFACE/speed) Mbps"
+        } | view
+        ;;
+
+# =========================================
+    "Enable (Hardware)")
+        sudo ip link set "$LAN_IFACE" up
+        echo "LAN enabled" | view
+        ;;
+
+    "Disable (Hardware)")
+        sudo ip link set "$LAN_IFACE" down
+        echo "LAN disabled" | view
+        ;;
+
+# =========================================
+    "Renew DHCP")
+        sudo dhcpcd -n "$LAN_IFACE"
+        echo "DHCP renewed" | view
+        ;;
+
+    "Release DHCP")
+        sudo dhcpcd -k "$LAN_IFACE"
+        echo "IP released" | view
+        ;;
+
+     "Enable dhcpcd")
+        sudo sv up dhcpcd
+        echo "dhcpcd enabled" | view
+        ;;
+
+    "Disable dhcpcd")
+        sudo sv down dhcpcd
+        echo "dhcpcd disabled" | view
+        ;;
+
+    "Restart dhcpcd")
+        sudo sv restart dhcpcd
+        echo "dhcpcd restarted" | view
+        ;;
+
+    "Check dhcpcd status")
+        sudo sv status dhcpcd | bat --paging=always
+        ;;
+# =========================================
+    "Driver Reset (Advanced)")
+        DRIVER=$(basename "$(readlink /sys/class/net/$LAN_IFACE/device/driver)")
+
+        {
+            echo "Resetting driver: $DRIVER"
+            sudo modprobe -r "$DRIVER"
+            sleep 2
+            sudo modprobe "$DRIVER"
+            echo "Driver reloaded"
+        } | view
+        ;;
+
+# =========================================
+    "Quit")
+        break
+        ;;
+    esac
+done

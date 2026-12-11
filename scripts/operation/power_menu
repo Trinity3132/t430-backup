@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+
+# DWM Terminal Power Menu
+# Void Linux / runit / elogind / fzf
+
+export FZF_DEFAULT_OPTS="
+    --layout=reverse
+    --height=35%
+    --margin=15%,35%
+    --border=rounded
+    --info=inline-right
+"
+
+while :; do
+
+    OPTION=$(
+        printf '%s\n' \
+           " - Lock screen" \
+            "󰒲 - Suspend" \
+            "󰜉 - Reboot" \
+            " - Shutdown" \
+            "󰜺 - Cancel" |
+            fzf --prompt="Power Control > "
+    )
+
+    case "$OPTION" in
+    *"Lock screen")
+        slock
+        ;;
+    *"Suspend")
+        loginctl suspend
+        ;;
+    *"Reboot")
+        loginctl reboot
+        ;;
+    *"Shutdown")
+        loginctl poweroff
+        ;;
+    *"Cancel"|"")
+        exit 0
+        ;;
+esac
+done

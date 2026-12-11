@@ -1,0 +1,991 @@
+#!/usr/bin/env bash
+
+# ============================================================
+# PulseAudio Audio Controller
+# Void Linux / DWM / st / fzf / Dunst
+# Requires: pactl, fzf
+# Optional: notify-send
+# ============================================================
+
+set -u
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+export FZF_DEFAULT_OPTS="
+    --layout=reverse
+    --height=60%
+    --margin=10%,20%
+    --border=rounded
+    --info=inline-right
+"
+
+APP_NAME="Audio Controller"
+
+# Nerd Font icons
+ICON_INFO="󰋼"
+ICON_SUCCESS="󰄬"
+ICON_WARNING="󰀦"
+ICON_ERROR="󰅙"
+
+# ============================================================
+# NOTIFICATION SYSTEM
+# ============================================================
+
+_notify() {
+    local type="$1"
+    local icon="$2"
+    local urgency="$3"
+    local timeout="$4"
+    local message="$5"
+
+    command -v notify-send >/dev/null 2>&1 || return 0
+
+    notify-send \
+        -a "$APP_NAME" \
+        -u "$urgency" \
+        -t "$timeout" \
+        -h string:x-dunst-stack-tag:"audioctl-$type" \
+        "$icon  $APP_NAME" \
+        "$message" 2>/dev/null || true
+}
+
+notify_info() {
+    _notify info "$ICON_INFO" low 3000 "$1"
+}
+
+notify_success() {
+    _notify success "$ICON_SUCCESS" normal 3000 "$1"
+}
+
+notify_warning() {
+    _notify warning "$ICON_WARNING" normal 5000 "$1"
+}
+
+notify_error() {
+    _notify error "$ICON_ERROR" critical 0 "$1"
+}
+
+# Default notification
+notify() {
+    notify_info "$1"
+}
+
+# Execute a pactl operation with notifications.
+run_audio_action() {
+    local success_message="$1"
+    local error_message="$2"
+    shift 2
+
+    if pactl "$@"; then
+        notify_success "$success_message"
+        return 0
+    else
+        notify_error "$error_message"
+        return 1
+    fi
+}
+
+# ============================================================
+# DEPENDENCY CHECK
+# ============================================================
+
+check_dependencies() {
+    local missing=()
+    local cmd
+
+    for cmd in pactl fzf; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            missing+=("$cmd")
+        fi
+    done
+
+    if (( ${#missing[@]} > 0 )); then
+        notify_error "Missing dependencies: ${missing[*]}"
+        printf 'Missing dependencies: %s\n' "${missing[*]}" >&2
+        return 1
+    fi
+
+    if ! pactl info >/dev/null 2>&1; then
+        notify_error "PulseAudio server is not available."
+        printf 'Unable to connect to PulseAudio.\n' >&2
+        return 1
+    fi
+
+    return 0
+}
+
+# ============================================================
+# GENERAL HELPERS
+# ============================================================
+
+menu_select() {
+    local prompt="$1"
+    local height="${2:-50%}"
+
+    fzf \
+        --prompt="$prompt" \
+        --height="$height" \
+        --reverse
+}
+
+get_device_description() {
+    local type="$1"
+    local target="$2"
+
+    pactl list "$type" 2>/dev/null | awk -v target="$target" '
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+        }
+
+        line ~ /^Name:/ {
+            sub(/^Name:[[:space:]]*/, "", line)
+            name = line
+        }
+
+        line ~ /^Description:/ {
+            sub(/^Description:[[:space:]]*/, "", line)
+
+            if (name == target) {
+                print line
+                exit
+            }
+        }
+    '
+}
+
+# ============================================================
+# DEVICE DISCOVERY
+# ============================================================
+
+list_microphones() {
+    pactl list short sources 2>/dev/null |
+        awk '$2 !~ /\.monitor$/ {print $2}'
+}
+
+list_outputs() {
+    pactl list short sinks 2>/dev/null |
+        awk '{print $2}'
+}
+
+# Automatically discovers every card with an input-capable
+# profile.
+#
+# Output fields:
+# CARD_INDEX
+# CARD_NAME
+# ACTIVE_PROFILE
+# ENABLE_PROFILE
+# OUTPUT_PROFILE
+
+list_input_cards() {
+    pactl list cards 2>/dev/null | awk '
+        function reset_card() {
+            index_id = ""
+            name = ""
+            active = ""
+            input_profile = ""
+            duplex_profile = ""
+            output_profile = ""
+            in_profiles = 0
+        }
+
+        function emit_card() {
+            if (name != "" && input_profile != "") {
+                enable_profile = duplex_profile
+
+                if (enable_profile == "")
+                    enable_profile = input_profile
+
+                print index_id "\t" name "\t" active "\t" \
+                      enable_profile "\t" output_profile
+            }
+        }
+
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+        }
+
+        /^Card #[0-9]+/ {
+            emit_card()
+            reset_card()
+
+            index_id = $2
+            sub(/#/, "", index_id)
+            next
+        }
+
+        line ~ /^Name:/ {
+            sub(/^Name:[[:space:]]*/, "", line)
+            name = line
+            next
+        }
+
+        line == "Profiles:" {
+            in_profiles = 1
+            next
+        }
+
+        line ~ /^Active Profile:/ {
+            in_profiles = 0
+            sub(/^Active Profile:[[:space:]]*/, "", line)
+            active = line
+            next
+        }
+
+        in_profiles && line ~ /: .*\(sinks:/ {
+            profile = line
+            sub(/: .*/, "", profile)
+
+            if (index(profile, "input:") > 0) {
+                if (index(profile, "+input:") > 0) {
+                    if (duplex_profile == "")
+                        duplex_profile = profile
+                } else if (input_profile == "") {
+                    input_profile = profile
+                }
+            }
+
+            if (profile ~ /^output:/ &&
+                index(profile, "input:") == 0) {
+                if (output_profile == "")
+                    output_profile = profile
+            }
+        }
+
+        END {
+            emit_card()
+        }
+    '
+}
+
+# Finds the PulseAudio source belonging to a card.
+
+get_card_source() {
+    local target_card="$1"
+
+    pactl list sources 2>/dev/null | awk -v target="$target_card" '
+        /^Source #[0-9]+/ {
+            name = ""
+            card = ""
+        }
+
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+        }
+
+        line ~ /^Name:/ {
+            sub(/^Name:[[:space:]]*/, "", line)
+            name = line
+        }
+
+        line ~ /^Card:/ {
+            sub(/^Card:[[:space:]]*/, "", line)
+            card = line
+        }
+
+        /^$/ {
+            if (card == target && name != "") {
+                print name
+                exit
+            }
+        }
+
+        END {
+            if (card == target && name != "")
+                print name
+        }
+    ' | head -n 1
+}
+
+source_exists() {
+    pactl list short sources 2>/dev/null |
+        awk -v target="$1" '$2 == target {found=1} END {exit !found}'
+}
+
+sink_exists() {
+    pactl list short sinks 2>/dev/null |
+        awk -v target="$1" '$2 == target {found=1} END {exit !found}'
+}
+
+# ============================================================
+# SOURCE / SINK INFORMATION
+# ============================================================
+
+get_source_volume() {
+    pactl get-source-volume "$1" 2>/dev/null |
+        awk -F'/' 'NR == 1 {gsub(/ /, "", $2); print $2}'
+}
+
+get_sink_volume() {
+    pactl get-sink-volume "$1" 2>/dev/null |
+        awk -F'/' 'NR == 1 {gsub(/ /, "", $2); print $2}'
+}
+
+get_source_mute() {
+    pactl get-source-mute "$1" 2>/dev/null |
+        awk '{print $2}'
+}
+
+get_sink_mute() {
+    pactl get-sink-mute "$1" 2>/dev/null |
+        awk '{print $2}'
+}
+
+get_default_source() {
+    pactl get-default-source 2>/dev/null
+}
+
+get_default_sink() {
+    pactl get-default-sink 2>/dev/null
+}
+
+# ============================================================
+# MICROPHONE PORT MANAGEMENT
+# ============================================================
+
+list_source_ports() {
+    local source="$1"
+
+    pactl list sources 2>/dev/null | awk -v target="$source" '
+        /^Source #[0-9]+/ {
+            name = ""
+            in_ports = 0
+            found = 0
+        }
+
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+        }
+
+        line ~ /^Name:/ {
+            sub(/^Name:[[:space:]]*/, "", line)
+            name = line
+            if (name == target)
+                found = 1
+            next
+        }
+
+        found && line == "Ports:" {
+            in_ports = 1
+            next
+        }
+
+        found && line ~ /^Active Port:/ {
+            in_ports = 0
+            next
+        }
+
+        in_ports && line ~ /^[^[:space:]].*:.*available:/ {
+            port = line
+            sub(/:.*/, "", port)
+
+            description = line
+            sub(/^[^:]*:[[:space:]]*/, "", description)
+            sub(/[[:space:]]*\\(type:.*/, "", description)
+            sub(/[[:space:]]*\\(priority:.*/, "", description)
+
+            available = "Unknown"
+
+            if (line ~ /available: yes/)
+                available = "Available"
+            else if (line ~ /available: no/)
+                available = "Unavailable"
+
+            print port "\t" description "\t" available
+        }
+    '
+}
+
+get_active_source_port() {
+    local source="$1"
+
+    pactl list sources 2>/dev/null | awk -v target="$source" '
+        /^Source #[0-9]+/ {
+            name = ""
+            found = 0
+        }
+
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+        }
+
+        line ~ /^Name:/ {
+            sub(/^Name:[[:space:]]*/, "", line)
+            name = line
+            if (name == target)
+                found = 1
+        }
+
+        found && line ~ /^Active Port:/ {
+            sub(/^Active Port:[[:space:]]*/, "", line)
+            print line
+            exit
+        }
+    '
+}
+
+select_microphone_port() {
+    local source="$1"
+    local ports selection port description availability
+
+    if ! source_exists "$source"; then
+        notify_warning "Microphone source is not available."
+        return
+    fi
+
+    ports="$(list_source_ports "$source")"
+
+    if [[ -z "$ports" ]]; then
+        notify_warning "No selectable microphone ports found."
+        return
+    fi
+
+    selection=$(
+        printf '%s\n' "$ports" |
+            awk -F '\t' '$3 == "Available"'
+    )
+
+    if [[ -z "$selection" ]]; then
+        notify_warning "No available microphone ports."
+        return
+    fi
+
+    selection=$(
+        printf '%s\n' "$selection" |
+            while IFS=$'\t' read -r port description availability; do
+                printf '%s\t%s [%s]\n' \
+                    "$port" "$description" "$availability"
+            done |
+            menu_select "Select microphone port > "
+    ) || return 0
+
+    port="${selection%%$'\t'*}"
+
+    if pactl set-source-port "$source" "$port"; then
+        notify_success "Microphone port selected."
+    else
+        notify_error "Unable to select microphone port."
+    fi
+}
+
+# ============================================================
+# MICROPHONE CARD MANAGER
+# ============================================================
+
+get_card_record() {
+    local target="$1"
+
+    list_input_cards |
+        awk -F '\t' -v target="$target" '$2 == target {print; exit}'
+}
+
+microphone_card_menu() {
+    local card_index="$1"
+    local card="$2"
+    local active="$3"
+    local enable_profile="$4"
+    local output_profile="$5"
+
+    local source action new_profile current_profile
+    local status action_menu
+
+    while true; do
+        current_profile="$(
+            list_input_cards |
+                awk -F '\t' -v target="$card" '$2 == target {print $3; exit}'
+        )"
+
+        [[ -n "$current_profile" ]] || {
+            notify_warning "Audio device is no longer available."
+            return
+        }
+
+        if [[ "$current_profile" == *input:* ]]; then
+            status="ENABLED"
+        else
+            status="DISABLED"
+        fi
+
+        source="$(get_card_source "$card_index")"
+
+        action_menu=$(
+            printf '%s\n' \
+                "$([[ "$status" == "ENABLED" ]] && echo '󰖁 Disable microphone' || echo '󰄬 Enable microphone')" \
+                "󰜺 Back"
+        )
+
+        action="$(printf '%s\n' "$action_menu" | menu_select "$card > [$status] ")"
+        [[ -n "$action" ]] || return 0
+
+        case "$action" in
+            "󰄬 Enable microphone")
+                if pactl set-card-profile "$card" "$enable_profile"; then
+                    sleep 1
+                    notify_success "$card microphone enabled."
+                else
+                    notify_error "Unable to enable $card microphone."
+                fi
+                ;;
+
+            "󰖁 Disable microphone")
+                if [[ -n "$output_profile" ]]; then
+                    new_profile="$output_profile"
+                else
+                    new_profile="off"
+                fi
+
+                if pactl set-card-profile "$card" "$new_profile"; then
+                    notify_success "$card microphone disabled."
+                else
+                    notify_error "Unable to disable $card microphone."
+                fi
+                ;;
+
+            "󰜺 Back")
+                return 0
+                ;;
+        esac
+    done
+}
+
+microphone_device_manager() {
+    local records selection
+    local card_index card active enable_profile output_profile
+    local status source record
+
+    while true; do
+        records="$(list_input_cards)"
+
+        if [[ -z "$records" ]]; then
+            notify_warning "No input-capable audio devices detected."
+            return
+        fi
+
+        selection=$(
+            printf '%s\n' "$records" |
+                while IFS=$'\t' read -r card_index card active enable_profile output_profile; do
+                    if [[ "$active" == *input:* ]]; then
+                        status="ON"
+                    else
+                        status="OFF"
+                    fi
+
+                    printf '%s\t%s [%s]\n' "$card" "$status"
+                done |
+                menu_select "Manage microphone devices > "
+        ) || return 0
+
+        card="${selection%%$'\t'*}"
+
+        [[ -n "$card" ]] || continue
+
+        record="$(get_card_record "$card")"
+
+        if [[ -z "$record" ]]; then
+            notify_error "Unable to find selected audio device."
+            continue
+        fi
+
+        IFS=$'\t' read -r \
+            card_index card active enable_profile output_profile <<< "$record"
+
+        microphone_card_menu \
+            "$card_index" \
+            "$card" \
+            "$active" \
+            "$enable_profile" \
+            "$output_profile"
+    done
+}
+
+# ============================================================
+# AUDIO OUTPUT SELECTION
+# ============================================================
+
+device_menu() {
+    local sink selection description default_sink
+
+    while true; do
+        default_sink="$(get_default_sink)"
+
+        selection=$(
+            while read -r sink; do
+                description="$(get_device_description sinks "$sink")"
+
+                if [[ "$sink" == "$default_sink" ]]; then
+                    printf '%s\t󰄬 %s - %s [DEFAULT]\n' \
+                        "$sink" "$sink" "$description"
+                else
+                    printf '%s\t   %s - %s\n' \
+                        "$sink" "$sink" "$description"
+                fi
+            done < <(list_outputs) |
+                menu_select "Select audio output > "
+        ) || return 0
+
+        sink="${selection%%$'\t'*}"
+
+        [[ -n "$sink" ]] || continue
+
+        if pactl set-default-sink "$sink"; then
+            notify_success "Default audio output changed."
+        else
+            notify_error "Unable to select audio output."
+        fi
+    done
+}
+
+# ============================================================
+# AUDIO INPUT SELECTION
+# ============================================================
+
+input_device_menu() {
+    local source selection description default_source
+
+    while true; do
+        default_source="$(get_default_source)"
+
+        selection=$(
+            while read -r source; do
+                description="$(get_device_description sources "$source")"
+
+                if [[ "$source" == "$default_source" ]]; then
+                    printf '%s\t󰄬 %s - %s [DEFAULT]\n' \
+                        "$source" "$source" "$description"
+                else
+                    printf '%s\t   %s - %s\n' \
+                        "$source" "$source" "$description"
+                fi
+            done < <(list_microphones) |
+                menu_select "Select audio input > "
+        ) || return 0
+
+        source="${selection%%$'\t'*}"
+
+        [[ -n "$source" ]] || continue
+
+        if pactl set-default-source "$source"; then
+            notify_success "Default audio input changed."
+        else
+            notify_error "Unable to select audio input."
+        fi
+    done
+}
+
+# ============================================================
+# VOLUME CONTROL
+# ============================================================
+
+change_sink_volume() {
+    local sink="$1"
+    local action volume
+
+    while true; do
+        volume="$(get_sink_volume "$sink")"
+
+        action=$(
+            printf '%s\n' \
+                "󰝝 Volume +5%" \
+                "󰝞 Volume -5%" \
+                "󰐎 Mute / Unmute" \
+                "󰕾 Set volume 50%" \
+                "󰕾 Set volume 75%" \
+                "󰕾 Set volume 100%" \
+                "󰜺 Back" |
+                menu_select "Output volume [$volume] > "
+        ) || return 0
+
+        case "$action" in
+            "󰝝 Volume +5%")
+                run_audio_action "Output volume increased." "Unable to increase output volume." \
+                    set-sink-volume "$sink" +5%
+                ;;
+            "󰝞 Volume -5%")
+                run_audio_action "Output volume decreased." "Unable to decrease output volume." \
+                    set-sink-volume "$sink" -5%
+                ;;
+            "󰐎 Mute / Unmute")
+                run_audio_action "Output mute state changed." "Unable to change output mute state." \
+                    set-sink-mute "$sink" toggle
+                ;;
+            "󰕾 Set volume 50%")
+                run_audio_action "Output volume set to 50%." "Unable to set output volume." \
+                    set-sink-volume "$sink" 50%
+                ;;
+            "󰕾 Set volume 75%")
+                run_audio_action "Output volume set to 75%." "Unable to set output volume." \
+                    set-sink-volume "$sink" 75%
+                ;;
+            "󰕾 Set volume 100%")
+                run_audio_action "Output volume set to 100%." "Unable to set output volume." \
+                    set-sink-volume "$sink" 100%
+                ;;
+            "󰜺 Back")
+                return 0
+                ;;
+        esac
+    done
+}
+
+change_source_volume() {
+    local source="$1"
+    local action volume mute
+
+    while true; do
+        volume="$(get_source_volume "$source")"
+        mute="$(get_source_mute "$source")"
+
+        action=$(
+            printf '%s\n' \
+                "󰝝 Volume +5%" \
+                "󰝞 Volume -5%" \
+                "󰐎 Mute / Unmute" \
+                "󰕾 Set volume 50%" \
+                "󰕾 Set volume 75%" \
+                "󰕾 Set volume 100%" \
+                "󰜺 Back" |
+                menu_select "Microphone [$volume | Mute: $mute] > "
+        ) || return 0
+
+        case "$action" in
+            "󰝝 Volume +5%")
+                run_audio_action "Microphone volume increased." "Unable to increase microphone volume." \
+                    set-source-volume "$source" +5%
+                ;;
+            "󰝞 Volume -5%")
+                run_audio_action "Microphone volume decreased." "Unable to decrease microphone volume." \
+                    set-source-volume "$source" -5%
+                ;;
+            "󰐎 Mute / Unmute")
+                run_audio_action "Microphone mute state changed." "Unable to change microphone mute state." \
+                    set-source-mute "$source" toggle
+                ;;
+            "󰕾 Set volume 50%")
+                run_audio_action "Microphone volume set to 50%." "Unable to set microphone volume." \
+                    set-source-volume "$source" 50%
+                ;;
+            "󰕾 Set volume 75%")
+                run_audio_action "Microphone volume set to 75%." "Unable to set microphone volume." \
+                    set-source-volume "$source" 75%
+                ;;
+            "󰕾 Set volume 100%")
+                run_audio_action "Microphone volume set to 100%." "Unable to set microphone volume." \
+                    set-source-volume "$source" 100%
+                ;;
+            "󰜺 Back")
+                return 0
+                ;;
+        esac
+    done
+}
+
+volume_menu() {
+    local selection device description
+
+    while true; do
+        selection=$(
+            {
+                printf '%s\n' "󰓃 Audio Outputs"
+
+                while read -r device; do
+                    description="$(get_device_description sinks "$device")"
+                    printf 'OUT\t%s\t%s\n' "$device" "$description"
+                done < <(list_outputs)
+
+                printf '%s\n' "󰍬 Microphone Inputs"
+
+                while read -r device; do
+                    description="$(get_device_description sources "$device")"
+                    printf 'MIC\t%s\t%s\n' "$device" "$description"
+                done < <(list_microphones)
+            } |
+                menu_select "Volume control > "
+        ) || return 0
+
+        case "$selection" in
+            OUT$'\t'*)
+                device="$(printf '%s' "$selection" | cut -f2)"
+                change_sink_volume "$device"
+                ;;
+            MIC$'\t'*)
+                device="$(printf '%s' "$selection" | cut -f2)"
+                change_source_volume "$device"
+                ;;
+            *)
+                continue
+                ;;
+        esac
+    done
+}
+
+# ============================================================
+# MICROPHONE CONTROL
+# ============================================================
+
+microphone_menu() {
+    local selection source description mute
+
+    while true; do
+        selection=$(
+            {
+                printf '%s\n' "󰟀 Manage Microphone Devices"
+
+                while read -r source; do
+                    description="$(get_device_description sources "$source")"
+                    mute="$(get_source_mute "$source")"
+
+                    printf 'MIC\t%s\t%s [Mute: %s]\n' \
+                        "$source" "$description" "$mute"
+                done < <(list_microphones)
+            } |
+                menu_select "Microphone control > "
+        ) || return 0
+
+        case "$selection" in
+            "󰟀 Manage Microphone Devices")
+                microphone_device_manager
+                ;;
+            MIC$'\t'*)
+                source="$(printf '%s' "$selection" | cut -f2)"
+
+                if source_exists "$source"; then
+                    change_source_volume "$source"
+                else
+                    notify_warning "Microphone source no longer exists."
+                fi
+                ;;
+            *)
+                continue
+                ;;
+        esac
+    done
+}
+
+# ============================================================
+# AUDIO INFORMATION
+# ============================================================
+
+audio_info() {
+    local default_sink default_source
+
+    default_sink="$(get_default_sink)"
+    default_source="$(get_default_source)"
+
+    {
+        printf 'AUDIO OUTPUT\n'
+        printf '%s\n' '----------------------------------------'
+        printf 'Default: %s\n' "$default_sink"
+        printf 'Description: %s\n\n' \
+            "$(get_device_description sinks "$default_sink")"
+
+        printf 'AUDIO INPUT\n'
+        printf '%s\n' '----------------------------------------'
+        printf 'Default: %s\n' "$default_source"
+        printf 'Description: %s\n\n' \
+            "$(get_device_description sources "$default_source")"
+
+        printf 'DETECTED MICROPHONE DEVICES\n'
+        printf '%s\n' '----------------------------------------'
+
+        list_input_cards |
+            while IFS=$'\t' read -r index card active enable_profile output_profile; do
+                printf 'Device: %s\n' "$card"
+                printf 'Active profile: %s\n' "$active"
+                printf 'Enable profile: %s\n' "$enable_profile"
+                printf 'Output profile: %s\n\n' "${output_profile:-N/A}"
+            done
+
+        printf 'AVAILABLE MICROPHONE SOURCES\n'
+        printf '%s\n' '----------------------------------------'
+
+        list_microphones |
+            while read -r source; do
+                printf '%s\n' "$source"
+                printf '  Description: %s\n' \
+                    "$(get_device_description sources "$source")"
+                printf '  Volume: %s\n' "$(get_source_volume "$source")"
+                printf '  Mute: %s\n\n' "$(get_source_mute "$source")"
+            done
+    } | fzf --no-multi --no-sort --prompt="Audio information > " \
+            --height=80% --layout=reverse --border=rounded
+}
+
+# ============================================================
+# MAIN MENU
+# ============================================================
+
+main_menu() {
+    local choice
+
+    while true; do
+        choice=$(
+            printf '%s\n' \
+                "󰓃 Select audio output" \
+                "󰍬 Select audio input" \
+                "󰕾 Volume control" \
+                "󰍯 Microphone control" \
+                "󰋼 Audio information" \
+                "󰜺 Exit" |
+                menu_select "Audio controller > "
+        ) || exit 0
+
+        case "$choice" in
+            "󰓃 Select audio output")
+                device_menu
+                ;;
+            "󰍬 Select audio input")
+                input_device_menu
+                ;;
+            "󰕾 Volume control")
+                volume_menu
+                ;;
+            "󰍯 Microphone control")
+                microphone_menu
+                ;;
+            "󰋼 Audio information")
+                audio_info
+                ;;
+            "󰜺 Exit")
+                exit 0
+                ;;
+        esac
+    done
+}
+
+# ============================================================
+# COMMAND LINE SHORTCUTS
+# ============================================================
+
+case "${1:-menu}" in
+    up)
+        run_audio_action "Output volume increased." "Unable to increase output volume." \
+            set-sink-volume @DEFAULT_SINK@ +5%
+        ;;
+    down)
+        run_audio_action "Output volume decreased." "Unable to decrease output volume." \
+            set-sink-volume @DEFAULT_SINK@ -5%
+        ;;
+    mute)
+        run_audio_action "Output mute state changed." "Unable to change output mute state." \
+            set-sink-mute @DEFAULT_SINK@ toggle
+        ;;
+    mic)
+        run_audio_action "Microphone mute state changed." "Unable to change microphone mute state." \
+            set-source-mute @DEFAULT_SOURCE@ toggle
+        ;;
+    menu)
+        check_dependencies || exit 1
+        main_menu
+        ;;
+    *)
+        printf 'Usage: %s {up|down|mute|mic|menu}\n' "$0"
+        exit 1
+        ;;
+esac
